@@ -1,0 +1,15 @@
+namespace kvclient_tests
+
+test "parse bloodkey URL with host, port, and password" {
+    let c1 = kvclient.BackendConfig.parse_url("bloodkey://127.0.0.1:6379", "petard:")?
+    assert c1.host == "127.0.0.1"
+    assert c1.port == 6379u16
+    assert c1.password == ""
+    assert c1.key_prefix == "petard:"
+
+    let c2 = kvclient.BackendConfig.parse_url("redis://:s3cr3t@10.0.0.5:6380/0", "app1:")?
+    assert c2.host == "10.0.0.5"
+    assert c2.port == 6380u16
+    assert c2.password == "s3cr3t"
+    assert c2.key_prefix == "app1:"
+}

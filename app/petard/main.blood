@@ -83,12 +83,13 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  petard check-hv")
     println("  petard inspect <image>")
     println("  petard run <image> [--input STR | --input-file PATH] [--timeout-ms N] [--max-mem-kb N] [--max-out-kb N]")
-    println("                     [--allow-clock] [--allow-random] [--allow-kv]")
+    println("                     [--allow-clock] [--allow-random] [--allow-kv] [--kv-backend URL]")
     println("                     [--allow-http-host HOST] [--secret NAME=VAL] [--json]")
-    println("  petard lua <script.lua | -e CODE> [--guest target/guests/lua_guest.bin] [--timeout-ms N] [--json]")
+    println("  petard lua <script.lua | -e CODE> [--guest target/guests/lua_guest.bin] [--timeout-ms N] [--allow-kv] [--kv-backend URL] [--json]")
     println("  petard wasm <module.wasm> [--guest target/guests/wasm_guest.bin] [--timeout-ms N] [--json]")
     println("  petard bench <image> [--iters N] [--cold-iters N] [--input STR]")
-    println("  petard daemon --image <image> [--bind 127.0.0.1] [--port 8477] [policy flags...]")
+    println("  petard daemon [--config workers.toml | --image <image>] [--bind 127.0.0.1] [--port 8477]")
+    println("                [--kv-backend bloodkey://127.0.0.1:6379] [policy flags...]")
     println("  petard top | --tui [--host 127.0.0.1] [--port 8477] [--once]")
 }
 
@@ -217,6 +218,19 @@ priv fn cmd_run(args: [str]) -> i32 needs {
         } else if a == "--allow-kv" {
             pol.allow_kv = true
             i = i + 1u64
+        } else if a == "--kv-backend" && i + 1u64 < args.len() {
+            let url = args[i + 1u64]
+            let parsed = try {
+                kvclient.BackendConfig.parse_url(url, "petard:cli:")?
+            } catch {
+                kvclient.Error { detail } => {
+                    eprintln("ERROR: invalid --kv-backend: ${detail}")
+                    return 2i32
+                }
+            }
+            pol.allow_kv = true
+            bridge.kv_backend = .Some(move parsed)
+            i = i + 2u64
         } else if a == "--allow-http-host" && i + 1u64 < args.len() {
             pol.allow_http = true
             pol.allowed_http_hosts.push(args[i + 1u64].clone())
@@ -323,24 +337,41 @@ priv fn cmd_run(args: [str]) -> i32 needs {
 priv fn cmd_daemon(args: [str]) -> i32 needs {
     hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio
 } {
-    let bind = "127.0.0.1"
-    let port: u16 = 8477u16
+    let config_path = ""
+    let bind = ""
+    let port_opt: Option<u16> = .None
     let image_path = ""
+    let lua_guest = "target/guests/lua_guest.bin"
+    let wasm_guest = "target/guests/wasm_guest.bin"
+    let kv_url = ""
     let pol = policy.SandboxPolicy.default_strict()
     let secrets = Vec.new<petard.SecretHeader>()
 
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
-        if a == "--image" && i + 1u64 < args.len() {
+        if a == "--config" && i + 1u64 < args.len() {
+            config_path = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--image" && i + 1u64 < args.len() {
             image_path = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--lua-guest" && i + 1u64 < args.len() {
+            lua_guest = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--wasm-guest" && i + 1u64 < args.len() {
+            wasm_guest = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--kv-backend" && i + 1u64 < args.len() {
+            kv_url = args[i + 1u64]
+            pol.allow_kv = true
             i = i + 2u64
         } else if a == "--bind" && i + 1u64 < args.len() {
             bind = args[i + 1u64]
             i = i + 2u64
         } else if a == "--port" && i + 1u64 < args.len() {
             if parse_u64(args[i + 1u64]) is .Some(v) {
-                if v > 0u64 && v <= 65535u64 { port = v.to_u16() }
+                if v > 0u64 && v <= 65535u64 { port_opt = .Some(v.to_u16()) }
             }
             i = i + 2u64
         } else if a == "--timeout-ms" && i + 1u64 < args.len() {
@@ -370,17 +401,69 @@ priv fn cmd_daemon(args: [str]) -> i32 needs {
         }
     }
 
+    let kv_override: Option<kvclient.BackendConfig> = if kv_url != "" {
+        let parsed = try {
+            kvclient.BackendConfig.parse_url(kv_url, "")?
+        } catch {
+            kvclient.Error { detail } => {
+                eprintln("ERROR: invalid --kv-backend: ${detail}")
+                return 2i32
+            }
+        }
+        .Some(move parsed)
+    } else {
+        .None
+    }
+
+    if config_path != "" {
+        let raw_cfg = try {
+            std.sys.Fs.read_regular_bounded(config_path, 1024u64 * 1024u64)?
+        } catch {
+            std.sys.IoError { .. } => {
+                eprintln("ERROR: cannot read manifest '${config_path}'")
+                return 1i32
+            }
+        }
+        let cfg_text = try {
+            raw_cfg.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                eprintln("ERROR: manifest '${config_path}' is not valid UTF-8")
+                return 1i32
+            }
+        }
+        let config = try {
+            daemon.parse_manifest(cfg_text)?
+        } catch {
+            daemon.ManifestError { detail } => {
+                eprintln("ERROR: manifest parse error: ${detail}")
+                return 2i32
+            }
+        }
+        if bind != "" { config.bind = bind.clone() }
+        if port_opt is .Some(p) { config.port = p }
+        if kv_override is .Some(bcfg) { config.kv_backend = .Some(move bcfg) }
+        for sec in move secrets { config.secrets.push(move sec) }
+        return daemon.serve(move config)
+    }
+
     if image_path == "" {
-        eprintln("Usage: petard daemon --image <guest.bin> [--bind 127.0.0.1] [--port 8477]")
+        eprintln("Usage: petard daemon --config <workers.toml> | --image <guest.bin> [--bind 127.0.0.1] [--port 8477]")
         return 2i32
     }
 
+    let eff_bind = if bind != "" { bind.clone() } else { "127.0.0.1" }
+    let eff_port = match port_opt { .Some(p) => p, .None => 8477u16 }
     let config = daemon.Config {
-        bind: bind.clone()
-        port: port
+        bind: eff_bind
+        port: eff_port
         image_path: image_path.clone()
+        lua_guest_path: lua_guest.clone()
+        wasm_guest_path: wasm_guest.clone()
         pol: move pol
+        kv_backend: move kv_override
         secrets: move secrets
+        apps: Vec.new<daemon.AppSpec>()
     }
     daemon.serve(move config)
 }

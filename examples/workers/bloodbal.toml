@@ -1,0 +1,16 @@
+# Example bloodbal reverse-proxy config sitting in front of petard daemon
+# for the pure-Blood Cloudflare Workers stack (bloodbal -> petard -> bloodkey).
+#
+# Run:
+#   1. bloodkey --port 6379
+#   2. petard daemon --config examples/workers/workers.toml --kv-backend bloodkey://127.0.0.1:6379 --port 8477
+#   3. bloodbal --config examples/workers/bloodbal.toml
+
+listen = "127.0.0.1:8080"
+
+[pools.petard_workers]
+backends = ["127.0.0.1:8477"]
+
+[[routes]]
+prefix = "/"
+pool = "petard_workers"

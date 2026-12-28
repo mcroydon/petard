@@ -1,0 +1,275 @@
+/// Zero-FFI pure-Blood RESP2 KV client for backing Petard's capability-gated
+/// `HOST_FN_KV_GET` / `HOST_FN_KV_SET` hypercalls against a live `bloodkey` (or Valkey/Redis) server.
+///
+/// Automatically namespaces every key as `<prefix><key>` so isolated workers
+/// cannot read or overwrite keys belonging to other apps or host state.
+namespace kvclient
+
+@derive(Show)
+pub struct Error {
+    pub detail: str
+}
+
+pub struct BackendConfig {
+    pub host: str
+    pub port: u16
+    pub password: str
+    pub key_prefix: str
+    pub default_ttl_ms: u64
+}
+
+pub fn BackendConfig.parse_url(url: str, key_prefix: str) -> BackendConfig fails { Error } {
+    // Accepts "bloodkey://[pass@]host[:port]" or "redis://[pass@]host[:port]" or "host:port"
+    let b = std.bytes.of_str(url)
+    let start: u64 = 0u64
+    let scheme_end: Option<u64> = .None
+    if b.len() >= 3u64 {
+        for i in 0u64..(b.len() - 2u64) {
+            if b[i] == 58u8 && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 {
+                scheme_end = .Some(i + 3u64)
+                break
+            }
+        }
+    }
+    if scheme_end is .Some(se) { start = se }
+
+    // Strip optional trailing /path
+    let end: u64 = b.len()
+    for i in start..b.len() {
+        if b[i] == 47u8 { end = i; break }
+    }
+    let auth_host = b[start..end]
+
+    let password = ""
+    let host_start: u64 = 0u64
+    for i in 0u64..auth_host.len() {
+        if auth_host[i] == 64u8 {
+            // Optional ":pass@" or "pass@"
+            let pstart: u64 = if auth_host[0u64] == 58u8 { 1u64 } else { 0u64 }
+            let pb = std.bytes.Bytes.with_capacity(i - pstart)
+            for k in pstart..i { pb.push_byte(auth_host[k]) }
+            password = try { pb.to_str()? } catch { std.Malformed { .. } => fail Error { detail: "invalid utf-8 password" } }
+            host_start = i + 1u64
+            break
+        }
+    }
+
+    let hp = auth_host[host_start..auth_host.len()]
+    let colon: u64 = hp.len()
+    for i in 0u64..hp.len() {
+        if hp[i] == 58u8 { colon = i; break }
+    }
+    if colon == 0u64 {
+        fail Error { detail: "empty bloodkey host in '${url}'" }
+    }
+    let hb = std.bytes.Bytes.with_capacity(colon)
+    for i in 0u64..colon { hb.push_byte(hp[i]) }
+    let host = try { hb.to_str()? } catch { std.Malformed { .. } => fail Error { detail: "invalid utf-8 host" } }
+
+    let port: u16 = if colon + 1u64 < hp.len() {
+        let acc: u64 = 0u64
+        for i in (colon + 1u64)..hp.len() {
+            let c = hp[i]
+            if c < 48u8 || c > 57u8 {
+                fail Error { detail: "invalid port in '${url}'" }
+            }
+            acc = acc * 10u64 + (c - 48u8).to_u64()
+        }
+        if acc == 0u64 || acc > 65535u64 {
+            fail Error { detail: "port out of range in '${url}'" }
+        }
+        acc.to_u16()
+    } else {
+        6379u16
+    }
+
+    BackendConfig {
+        host: host
+        port: port
+        password: password
+        key_prefix: key_prefix.clone()
+        default_ttl_ms: 0u64
+    }
+}
+
+priv fn push_bulk(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(36u8) // '$'
+    out.push_bytes(std.bytes.of_str("${data.len()}\r\n"))
+    out.push_bytes(data)
+    out.push_bytes(std.bytes.of_str("\r\n"))
+}
+
+priv fn parse_i64_ascii(data: [u8]) -> Option<i64> {
+    if data.len() == 0u64 { return .None }
+    let neg = false
+    let start: u64 = 0u64
+    if data[0u64] == 45u8 { neg = true; start = 1u64 }
+    if start >= data.len() { return .None }
+    let acc: i64 = 0i64
+    for i in start..data.len() {
+        let c = data[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+priv fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if data.len() < from + 2u64 { return .None }
+    for i in from..(data.len() - 1u64) {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn connect_and_auth(cfg: BackendConfig) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip(cfg.host, cfg.port)?
+    } catch {
+        std.Malformed { .. } => {
+            let ips = try {
+                std.sys.Dns.resolve(cfg.host)?
+            } catch {
+                std.sys.DnsError.InvalidHost { .. } => fail Error { detail: "invalid host '${cfg.host}'" }
+                std.sys.DnsError.NotFound { .. } => fail Error { detail: "host not found '${cfg.host}'" }
+                std.sys.DnsError.TemporaryFailure { .. } => fail Error { detail: "dns temp failure '${cfg.host}'" }
+                std.sys.DnsError.ServerFailure { .. } => fail Error { detail: "dns server failure '${cfg.host}'" }
+                std.sys.DnsError.OutOfMemory { .. } => fail Error { detail: "dns oom" }
+                std.sys.DnsError.Platform { .. } => fail Error { detail: "dns platform failure" }
+            }
+            if ips.len() == 0u64 { fail Error { detail: "no dns records for '${cfg.host}'" } }
+            try {
+                std.sys.SocketAddr.parse_ip(ips[0u64], cfg.port)?
+            } catch {
+                std.Malformed { .. } => fail Error { detail: "invalid resolved ip" }
+            }
+        }
+    }
+
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { .. } => fail Error { detail: "cannot connect to bloodkey at ${cfg.host}:${cfg.port}" }
+    }
+
+    if cfg.password != "" {
+        let auth_req = std.bytes.Bytes.with_capacity(64u64)
+        auth_req.push_bytes(std.bytes.of_str("*2\r\n"))
+        push_bulk(mut auth_req, std.bytes.of_str("AUTH"))
+        push_bulk(mut auth_req, std.bytes.of_str(cfg.password))
+        let sent = try { std.sys.Net.send(fd, auth_req.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !sent {
+            let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            fail Error { detail: "bloodkey AUTH send failed" }
+        }
+        let resp = std.bytes.Bytes.with_capacity(64u64)
+        let n = try { std.sys.Net.recv_upto(fd, mut resp, 256u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 || resp.view_of()[0u64] != 43u8 {
+            let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            fail Error { detail: "bloodkey AUTH rejected" }
+        }
+    }
+    fd
+}
+
+priv fn read_resp_bulk(fd: std.os.Fd, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Net } fails { Error } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    while buf.len() < max_bytes + 64u64 {
+        let v = buf.view_of()
+        if find_crlf(v, 0u64) is .Some(crlf) {
+            let tag = v[0u64]
+            if tag == 45u8 {
+                // '-' RESP error
+                fail Error { detail: "bloodkey returned error" }
+            }
+            if tag == 36u8 {
+                // '$' bulk string
+                let len_opt = parse_i64_ascii(v[1u64..crlf])
+                let blen = match len_opt {
+                    .Some(n) => n
+                    .None => fail Error { detail: "malformed RESP bulk length" }
+                }
+                if blen < 0i64 { return .None }
+                let need_u = blen.to_u64()
+                if need_u > max_bytes { fail Error { detail: "bloodkey value exceeds cap" } }
+                let total_need = crlf + 2u64 + need_u + 2u64
+                if v.len() >= total_need {
+                    let out = Vec.with_capacity<u8>(need_u)
+                    let start = crlf + 2u64
+                    for i in 0u64..need_u { out.push(v[start + i]) }
+                    return .Some(out)
+                }
+            } else {
+                // Simple string / integer: no bulk payload
+                return .None
+            }
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { fail Error { detail: "unexpected EOF from bloodkey" } }
+    }
+    fail Error { detail: "bloodkey response exceeded limit" }
+}
+
+/// Perform a namespaced `GET <prefix><key>` against a live `bloodkey` / Valkey server.
+pub fn kv_get(config: BackendConfig, key: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let fd = connect_and_auth(config)?
+    let full_key = "${config.key_prefix}${key}"
+    let req = std.bytes.Bytes.with_capacity(64u64 + full_key.len())
+    req.push_bytes(std.bytes.of_str("*2\r\n"))
+    push_bulk(mut req, std.bytes.of_str("GET"))
+    push_bulk(mut req, std.bytes.of_str(full_key))
+
+    let sent = try { std.sys.Net.send(fd, req.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !sent {
+        let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        fail Error { detail: "bloodkey GET send failed" }
+    }
+
+    let res_opt = try {
+        let got = read_resp_bulk(fd, max_bytes)?
+        let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        got
+    } catch {
+        Error { detail } => {
+            let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            fail Error { detail: detail }
+        }
+    }
+    res_opt
+}
+
+/// Perform a namespaced `SET <prefix><key> <val> [PX <ttl_ms>]` against a live `bloodkey` / Valkey server.
+pub fn kv_set(config: BackendConfig, key: str, val: [u8]) needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let fd = connect_and_auth(config)?
+    let full_key = "${config.key_prefix}${key}"
+    let req = std.bytes.Bytes.with_capacity(96u64 + full_key.len() + val.len())
+    if config.default_ttl_ms > 0u64 {
+        req.push_bytes(std.bytes.of_str("*5\r\n"))
+        push_bulk(mut req, std.bytes.of_str("SET"))
+        push_bulk(mut req, std.bytes.of_str(full_key))
+        push_bulk(mut req, val)
+        push_bulk(mut req, std.bytes.of_str("PX"))
+        push_bulk(mut req, std.bytes.of_str("${config.default_ttl_ms}"))
+    } else {
+        req.push_bytes(std.bytes.of_str("*3\r\n"))
+        push_bulk(mut req, std.bytes.of_str("SET"))
+        push_bulk(mut req, std.bytes.of_str(full_key))
+        push_bulk(mut req, val)
+    }
+
+    let sent = try { std.sys.Net.send(fd, req.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !sent {
+        let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        fail Error { detail: "bloodkey SET send failed" }
+    }
+
+    let resp = std.bytes.Bytes.with_capacity(64u64)
+    let n = try { std.sys.Net.recv_upto(fd, mut resp, 256u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if n == 0u64 || resp.view_of()[0u64] != 43u8 {
+        fail Error { detail: "bloodkey SET failed" }
+    }
+}

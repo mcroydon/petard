@@ -1,0 +1,37 @@
+namespace daemon_tests
+
+test "parse_manifest parses multi-app workers TOML" {
+    let toml = """
+bind = "127.0.0.1"
+port = 9001
+kv_backend = "bloodkey://127.0.0.1:6379"
+timeout_ms = 150
+
+[[app]]
+name = "counter"
+kind = "lua"
+route = "/hits"
+src = "examples/workers/counter.lua"
+allow_kv = true
+
+[[app]]
+name = "sha"
+kind = "native"
+host = "sha.local"
+route = "/hash"
+image = "target/guests/sha256.bin"
+"""
+    let cfg = daemon.parse_manifest(toml)?
+    assert cfg.bind == "127.0.0.1"
+    assert cfg.port == 9001u16
+    assert cfg.kv_backend is .Some(_)
+    assert cfg.apps.len() == 2u64
+    assert cfg.apps[0u64].name == "counter"
+    assert cfg.apps[0u64].kind == .Lua
+    assert cfg.apps[0u64].route_prefix == "/hits"
+    assert cfg.apps[0u64].pol.allow_kv
+    assert cfg.apps[0u64].pol.timeout_ms == 150u64
+    assert cfg.apps[1u64].name == "sha"
+    assert cfg.apps[1u64].kind == .Native
+    assert cfg.apps[1u64].host_match == "sha.local"
+}

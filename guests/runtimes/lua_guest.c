@@ -256,6 +256,14 @@ static int g_depth = 0;
 static int g_returning = 0;
 static Val g_ret_val;
 
+/* Optional Workers HTTP request context populated when invoked via PTWKR01 envelope */
+static const char *g_req_method = "GET";
+static uint32_t g_req_method_len = 3;
+static const char *g_req_path = "/";
+static uint32_t g_req_path_len = 1;
+static const char *g_req_body = "";
+static uint32_t g_req_body_len = 0;
+
 static void set_var(const char *name, uint32_t nlen, Val val, int is_local) {
     if (!is_local) {
         for (int i = (int)g_nvars - 1; i >= 0; i--) {
@@ -319,6 +327,43 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
     }
     if (s_eq(name, nlen, "tostring")) {
         return nargs > 0 ? to_str_val(args[0]) : v_str("nil", 3);
+    }
+    if (s_eq(name, nlen, "tonumber")) {
+        if (nargs == 0) return v_nil();
+        if (args[0].type == VAL_NUM) return args[0];
+        if (args[0].type == VAL_STR && args[0].slen > 0) {
+            uint32_t idx = 0;
+            int neg = 0;
+            if (args[0].str[0] == '-') { neg = 1; idx = 1; }
+            if (idx >= args[0].slen) return v_nil();
+            int64_t acc = 0;
+            for (; idx < args[0].slen; idx++) {
+                char ch = args[0].str[idx];
+                if (ch < '0' || ch > '9') return v_nil();
+                acc = acc * 10 + (ch - '0');
+            }
+            return v_num(neg ? -acc : acc);
+        }
+        return v_nil();
+    }
+    if (s_eq(name, nlen, "req_method")) {
+        return v_str(g_req_method, g_req_method_len);
+    }
+    if (s_eq(name, nlen, "req_path")) {
+        return v_str(g_req_path, g_req_path_len);
+    }
+    if (s_eq(name, nlen, "req_body")) {
+        return v_str(g_req_body, g_req_body_len);
+    }
+    if (s_eq(name, nlen, "http_get") && nargs >= 1) {
+        Val u = to_str_val(args[0]);
+        char *req = (char *)halloc(5 + u.slen);
+        req[0] = 'G'; req[1] = 'E'; req[2] = 'T'; req[3] = ' ';
+        for (uint32_t i = 0; i < u.slen; i++) req[4 + i] = u.str[i];
+        req[4 + u.slen] = '\n';
+        char *resp = (char *)halloc(4096);
+        uint64_t n = petard_host_call(PETARD_FN_HTTP_FETCH, req, 5 + u.slen, resp, 4096).r0;
+        return v_str(resp, (uint32_t)n);
     }
     if (s_eq(name, nlen, "len")) {
         if (nargs > 0 && args[0].type == VAL_STR) return v_num((int64_t)args[0].slen);
@@ -616,18 +661,57 @@ static void exec_block(int stop1, int stop2, int stop3) {
     }
 }
 
+static uint32_t parse_u32_line(const char *s, uint32_t len, uint32_t *pos) {
+    uint32_t acc = 0;
+    while (*pos < len && s[*pos] != '\n') {
+        char c = s[(*pos)++];
+        if (c >= '0' && c <= '9') acc = acc * 10 + (uint32_t)(c - '0');
+    }
+    if (*pos < len && s[*pos] == '\n') (*pos)++;
+    return acc;
+}
+
+static void parse_str_line(const char *s, uint32_t len, uint32_t *pos, const char **out_p, uint32_t *out_l) {
+    uint32_t start = *pos;
+    while (*pos < len && s[*pos] != '\n') (*pos)++;
+    *out_p = s + start;
+    *out_l = *pos - start;
+    if (*pos < len && s[*pos] == '\n') (*pos)++;
+}
+
 void petard_entry(const petard_boot_info_t *boot) {
     g_heap = (uint8_t *)(uintptr_t)boot->heap_start;
     g_heap_cap = boot->heap_size;
     g_heap_pos = 0;
 
     uint64_t n = petard_input_len();
-    if (n > 65536) n = 65536;
-    char *src = (char *)halloc(n + 1);
-    uint64_t got = petard_read_in(src, n, 0);
-    src[got] = '\0';
+    if (n > 131072) n = 131072;
+    char *raw = (char *)halloc(n + 1);
+    uint64_t got = petard_read_in(raw, n, 0);
+    raw[got] = '\0';
 
-    lex_all(src, (uint32_t)got);
+    const char *src = raw;
+    uint32_t src_len = (uint32_t)got;
+
+    /* Check for Workers HTTP envelope: "PTWKR01\n<script_len>\n<method>\n<path>\n<body_len>\n<script><body...>" */
+    if (got >= 8 && s_eq(raw, 8, "PTWKR01\n")) {
+        uint32_t p = 8;
+        uint32_t slen = parse_u32_line(raw, (uint32_t)got, &p);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_method, &g_req_method_len);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_path, &g_req_path_len);
+        uint32_t blen = parse_u32_line(raw, (uint32_t)got, &p);
+        if (p + slen <= (uint32_t)got) {
+            src = raw + p;
+            src_len = slen;
+            uint32_t bpos = p + slen;
+            if (bpos + blen <= (uint32_t)got) {
+                g_req_body = raw + bpos;
+                g_req_body_len = blen;
+            }
+        }
+    }
+
+    lex_all(src, src_len);
     g_pos = 0;
     exec_block(TK_EOF, TK_EOF, TK_EOF);
     petard_exit(0);

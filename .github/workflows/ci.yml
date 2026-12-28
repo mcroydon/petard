@@ -73,6 +73,7 @@ jobs:
             python3 tools/conformance/security_probe.py
             python3 tools/conformance/daemon_egress_probe.py
             python3 tools/conformance/runtimes_probe.py
+            python3 tools/conformance/workers_stack_probe.py
             ./target/petard bench target/guests/hello.bin --cold-iters 10 --iters 200
           else
             echo "Hardware virtualization unavailable on this runner; skipping live VM probes"

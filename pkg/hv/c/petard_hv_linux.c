@@ -34,10 +34,13 @@ typedef struct {
 
 #if defined(__x86_64__)
 /* 4 KB page tables covering [0 .. 64 MB) using 32 PT pages (128 KB) + PML4 + PDPT + PD = 140 KB.
- * Mapped in slot 15 at high GPA 0x0F00_0000 (240 MB) out of the way of guest RAM. */
+ * Mapped in slot 15 at high GPA 0x0F00_0000 (240 MB) out of the way of guest RAM.
+ * Plus a 4 KB read-only/exec trap page (slot 14) at 0x03FF_F000 holding a 16-vector IDT + 14-byte
+ * #PF handler so BOTH Intel VT-x and AMD-V report exact CR2, RIP, and I/D (Insn vs Data) bits. */
 #define PETARD_PT_GPA       0x0F000000ULL
 #define PETARD_PT_NUM_PDS   32u /* 32 * 2 MB = 64 MB guest virtual/physical address space */
 #define PETARD_PT_TOTAL_SZ  ((3u + PETARD_PT_NUM_PDS) * 4096ULL)
+#define PETARD_TRAP_GPA     0x03FFF000ULL /* Top 4 KB of 64 MB window (pd=31, pt=511), mapped R-X */
 #define PETARD_PTE_PRESENT  (1ULL << 0)
 #define PETARD_PTE_WRITE    (1ULL << 1)
 #define PETARD_PTE_NX       (1ULL << 63)
@@ -54,6 +57,7 @@ typedef struct {
 #if defined(__x86_64__)
     uint8_t *pt_host;
     uint64_t pt_gpa;
+    uint8_t *trap_host;
 #endif
     pthread_t runner_tid;
     pthread_t wd_thread;
@@ -224,6 +228,55 @@ uint64_t petard_hv_create(int32_t *out_err) {
         petard_hv_destroy((uint64_t)(uintptr_t)vm);
         return 0;
     }
+
+    /* Map 4 KB read-only/exec trap page (slot 14) with 64-bit IDT[14] (#PF) + 14-byte stub.
+     * Guarantees exact CR2, RIP, and I/D (Insn vs Data) bits on both Intel VT-x and AMD-V. */
+    vm->trap_host = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (vm->trap_host == MAP_FAILED) {
+        if (out_err) *out_err = -ENOMEM;
+        petard_hv_destroy((uint64_t)(uintptr_t)vm);
+        return 0;
+    }
+    uint64_t pf_stub_va = PETARD_TRAP_GPA + 0x800ULL;
+    uint8_t *idt14 = vm->trap_host + (14u * 16u);
+    idt14[0] = (uint8_t)(pf_stub_va & 0xFFu);
+    idt14[1] = (uint8_t)((pf_stub_va >> 8) & 0xFFu);
+    idt14[2] = 0x08u; /* CS selector */
+    idt14[3] = 0x00u;
+    idt14[4] = 0x00u; /* IST = 0 */
+    idt14[5] = 0x8Eu; /* Present | DPL 0 | 64-bit Interrupt Gate */
+    idt14[6] = (uint8_t)((pf_stub_va >> 16) & 0xFFu);
+    idt14[7] = (uint8_t)((pf_stub_va >> 24) & 0xFFu);
+    idt14[8] = (uint8_t)((pf_stub_va >> 32) & 0xFFu);
+    idt14[9] = (uint8_t)((pf_stub_va >> 40) & 0xFFu);
+    idt14[10] = (uint8_t)((pf_stub_va >> 48) & 0xFFu);
+    idt14[11] = (uint8_t)((pf_stub_va >> 56) & 0xFFu);
+    /* #PF stub: pop %rax; mov (%rsp), %rsi; mov %cr2, %rdi; mov $0x51c, %edx; outl %eax, %dx; hlt */
+    static const uint8_t pf_stub[14] = {
+        0x58,                   /* pop %rax (PF error code) */
+        0x48, 0x8b, 0x34, 0x24, /* mov (%rsp), %rsi (faulting RIP) */
+        0x0f, 0x20, 0xd7,       /* mov %cr2, %rdi (faulting VA) */
+        0xba, 0x1c, 0x05, 0x00, 0x00, /* mov $0x51c, %edx */
+        0xef                    /* outl %eax, %dx */
+    };
+    memcpy(vm->trap_host + 0x800, pf_stub, sizeof(pf_stub));
+    vm->trap_host[0x800 + sizeof(pf_stub)] = 0xF4; /* hlt */
+
+    struct kvm_userspace_memory_region trap_reg = {
+        .slot = 14,
+        .flags = KVM_MEM_READONLY,
+        .guest_phys_addr = PETARD_TRAP_GPA,
+        .memory_size = 4096,
+        .userspace_addr = (uint64_t)(uintptr_t)vm->trap_host,
+    };
+    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &trap_reg) < 0) {
+        if (out_err) *out_err = -errno;
+        petard_hv_destroy((uint64_t)(uintptr_t)vm);
+        return 0;
+    }
+    /* Map trap page R-X (no WRITE bit!) in guest page table at pd=31, pt=511 */
+    uint64_t *trap_pt = (uint64_t *)(vm->pt_host + ((3ULL + 31ULL) * 4096ULL));
+    trap_pt[511] = PETARD_TRAP_GPA | PETARD_PTE_PRESENT;
 #endif
 
     struct sigaction sa;
@@ -262,6 +315,9 @@ void petard_hv_destroy(uint64_t handle) {
         }
     }
 #if defined(__x86_64__)
+    if (vm->trap_host && vm->trap_host != MAP_FAILED) {
+        munmap(vm->trap_host, 4096);
+    }
     if (vm->pt_host && vm->pt_host != MAP_FAILED) {
         munmap(vm->pt_host, PETARD_PT_TOTAL_SZ);
     }
@@ -276,7 +332,7 @@ void petard_hv_destroy(uint64_t handle) {
 int32_t petard_hv_map_region(uint64_t handle, uint64_t gpa, uint64_t size, uint32_t perms) {
     if (!handle || size == 0) return -EINVAL;
     petard_vm_t *vm = (petard_vm_t *)(uintptr_t)handle;
-    if (vm->num_regions >= 15) return -ENOSPC;
+    if (vm->num_regions >= 14) return -ENOSPC;
 
     uint64_t ps = petard_hv_page_size();
     if ((gpa & (ps - 1)) != 0 || (size & (ps - 1)) != 0) return -EINVAL;
@@ -287,8 +343,7 @@ int32_t petard_hv_map_region(uint64_t handle, uint64_t gpa, uint64_t size, uint3
     }
 
 #if defined(__x86_64__)
-    uint64_t max_pt_addr = (uint64_t)PETARD_PT_NUM_PDS * 2ULL * 1024ULL * 1024ULL;
-    if (gpa + size > max_pt_addr || gpa + size < gpa) return -ERANGE;
+    if (gpa + size > PETARD_TRAP_GPA || gpa + size < gpa) return -ERANGE;
 #endif
 
     void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -377,8 +432,8 @@ int32_t petard_hv_reset_vcpu(uint64_t handle, uint64_t entry_pc, uint64_t stack_
     /* PE | MP | ET | NE | WP | PG (WP enforces read-only pages even in CPL0!) */
     sregs.cr0 = 0x80010033ULL;
     sregs.efer = (1ULL << 8) | (1ULL << 10) | (1ULL << 11); /* LME | LMA | NXE */
-    sregs.idt.base = 0;
-    sregs.idt.limit = 0;
+    sregs.idt.base = PETARD_TRAP_GPA;
+    sregs.idt.limit = 0xFFu; /* Vectors 0..15 incl. #PF (14) */
     struct kvm_segment cs = {
         .base = 0, .limit = 0xFFFFFFFFu, .selector = 0x08,
         .type = 11, .present = 1, .dpl = 0, .db = 0, .s = 1, .l = 1, .g = 1,
@@ -485,6 +540,14 @@ int32_t petard_hv_run(uint64_t handle, uint64_t timeout_ns, petard_exit_t *out_e
         out_exit->a3 = regs.r9;
         out_exit->a4 = regs.rcx;
         out_exit->a5 = regs.r8;
+        return 0;
+    }
+    if (vm->run->exit_reason == KVM_EXIT_IO && vm->run->io.direction == KVM_EXIT_IO_OUT && vm->run->io.port == 0x051Cu) {
+        /* Hardware #PF trap from IDT[14] stub: rax=err_code (bit 4=I/D), rdi=CR2, rsi=faulting RIP */
+        out_exit->pc = regs.rsi;
+        out_exit->fault_addr = regs.rdi;
+        out_exit->syndrome = regs.rax;
+        out_exit->kind = (regs.rax & 0x10ULL) ? PETARD_EXIT_INSN_ABORT : PETARD_EXIT_DATA_ABORT;
         return 0;
     }
     if (vm->run->exit_reason == KVM_EXIT_HLT) {

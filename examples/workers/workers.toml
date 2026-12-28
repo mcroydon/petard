@@ -1,0 +1,27 @@
+# Declarative Petard Workers manifest — hosts multiple untrusted Blood/Wasm/Lua apps
+# behind a single HTTP port with hardware microVM isolation and optional bloodkey KV.
+bind = "127.0.0.1"
+port = 8477
+lua_guest = "target/guests/lua_guest.bin"
+wasm_guest = "target/guests/wasm_guest.bin"
+timeout_ms = 200
+
+[[app]]
+name = "counter"
+kind = "lua"
+route = "/hits"
+src = "examples/workers/counter.lua"
+allow_kv = true
+
+[[app]]
+name = "greeter"
+kind = "lua"
+route = "/greet"
+src = "examples/workers/greeter.lua"
+allow_kv = true
+
+[[app]]
+name = "sha256"
+kind = "native"
+route = "/sha256"
+image = "target/guests/sha256.bin"

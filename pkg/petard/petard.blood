@@ -40,9 +40,11 @@ pub struct SecretHeader {
     pub value: str
 }
 
-/// Host-side state for capability-gated guest RPCs (KV store & secret-injected HTTP egress).
+/// Host-side state for capability-gated guest RPCs (in-memory or live `bloodkey` KV store & secret-injected HTTP egress).
 pub struct HostBridge {
     pub kv: Map<str, Vec<u8>>
+    pub kv_backend: Option<kvclient.BackendConfig>
+    pub kv_namespace: str
     pub secrets: Vec<SecretHeader>
     pub kv_ops: u64
     pub http_calls: u64
@@ -52,6 +54,8 @@ pub struct HostBridge {
 pub fn HostBridge.empty() -> HostBridge {
     HostBridge {
         kv: Map.new<str, Vec<u8>>()
+        kv_backend: .None
+        kv_namespace: ""
         secrets: Vec.new<SecretHeader>()
         kv_ops: 0u64
         http_calls: 0u64
@@ -796,11 +800,22 @@ pub fn Sandbox.run_with_bridge(
                             let klen = req_buf[0u64].to_u64() | (req_buf[1u64].to_u64() << 8u64) | (req_buf[2u64].to_u64() << 16u64) | (req_buf[3u64].to_u64() << 24u64)
                             if 4u64 + klen <= req_len {
                                 let key = bytes_to_str(req_buf[4u64..(4u64 + klen)])
+                                let full_key = if bridge.kv_namespace != "" { "${bridge.kv_namespace}${key}" } else { key }
                                 let val = Vec.with_capacity<u8>(req_len - 4u64 - klen)
                                 for i in (4u64 + klen)..req_len { val.push(req_buf[i]) }
-                                bridge.kv.insert(move key, move val)
                                 bridge.kv_ops = bridge.kv_ops + 1u64
-                                0u64
+                                if bridge.kv_backend is .Some(bcfg) {
+                                    let ok_bk = try {
+                                        kvclient.kv_set(bcfg, full_key, val)?
+                                        0u64
+                                    } catch {
+                                        kvclient.Error { .. } => 2u64
+                                    }
+                                    ok_bk
+                                } else {
+                                    bridge.kv.insert(move full_key, move val)
+                                    0u64
+                                }
                             } else { 1u64 }
                         } else { 1u64 }
                         try { sb.vm.set_ret(ret_code, 0u64)? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
@@ -812,8 +827,25 @@ pub fn Sandbox.run_with_bridge(
                             try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
                         }
                         let key = bytes_to_str(req_buf)
+                        let full_key = if bridge.kv_namespace != "" { "${bridge.kv_namespace}${key}" } else { key }
                         bridge.kv_ops = bridge.kv_ops + 1u64
-                        let found_len: u64 = if bridge.kv.get_view_str(key) is .Some(val) {
+                        let found_len: u64 = if bridge.kv_backend is .Some(bcfg) {
+                            let bk_val: Option<Vec<u8>> = try {
+                                kvclient.kv_get(bcfg, full_key, resp_cap)?
+                            } catch {
+                                kvclient.Error { .. } => .None
+                            }
+                            match bk_val {
+                                .Some(val) => {
+                                    let n = if val.len() < resp_cap { val.len() } else { resp_cap }
+                                    if n > 0u64 {
+                                        try { sb.vm.mem_write(resp_gpa, val[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                                    }
+                                    n
+                                }
+                                .None => 18_446_744_073_709_551_615u64
+                            }
+                        } else if bridge.kv.get_view_str(full_key) is .Some(val) {
                             let n = if val.len() < resp_cap { val.len() } else { resp_cap }
                             if n > 0u64 {
                                 try { sb.vm.mem_write(resp_gpa, val[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }

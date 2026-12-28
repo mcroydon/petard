@@ -1,0 +1,189 @@
+/// Declarative TOML manifest parser for `petard daemon --config workers.toml`.
+///
+/// Supports top-level daemon settings (`bind`, `port`, `kv_backend`, `lua_guest`, `wasm_guest`,
+/// `timeout_ms`) and repeatable `[[app]]` blocks (`name`, `kind`, `route`, `host`, `src`,
+/// `image`, `timeout_ms`, `allow_clock`, `allow_random`, `allow_kv`, `allow_http_host`).
+namespace daemon
+
+@derive(Show)
+pub struct ManifestError {
+    pub detail: str
+}
+
+priv fn trim_ascii(data: [u8]) -> [u8] {
+    let s: u64 = 0u64
+    let e: u64 = data.len()
+    while s < e && (data[s] == 32u8 || data[s] == 9u8 || data[s] == 13u8) { s = s + 1u64 }
+    while e > s && (data[e - 1u64] == 32u8 || data[e - 1u64] == 9u8 || data[e - 1u64] == 13u8) { e = e - 1u64 }
+    data[s..e]
+}
+
+priv fn strip_comment(line: [u8]) -> [u8] {
+    let in_q = false
+    for i in 0u64..line.len() {
+        let c = line[i]
+        if c == 34u8 { in_q = !in_q }
+        else if c == 35u8 && !in_q { return line[0u64..i] }
+    }
+    line
+}
+
+priv fn unquote_str(v: [u8]) -> str {
+    let t = trim_ascii(v)
+    let inner = if t.len() >= 2u64 && ((t[0u64] == 34u8 && t[t.len() - 1u64] == 34u8) || (t[0u64] == 39u8 && t[t.len() - 1u64] == 39u8)) {
+        t[1u64..(t.len() - 1u64)]
+    } else {
+        t
+    }
+    let b = std.bytes.Bytes.with_capacity(inner.len())
+    for i in 0u64..inner.len() { b.push_byte(inner[i]) }
+    try { b.to_str()? } catch { std.Malformed { .. } => "<invalid>" }
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parse a `workers.toml` manifest into a `Config` with one or more `AppSpec` entries.
+pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
+    let bind = "127.0.0.1"
+    let port: u16 = 8477u16
+    let kv_url = ""
+    let lua_guest = "target/guests/lua_guest.bin"
+    let wasm_guest = "target/guests/wasm_guest.bin"
+    let default_timeout_ms: u64 = 250u64
+    let apps = Vec.new<AppSpec>()
+    let secrets = Vec.new<petard.SecretHeader>()
+
+    let in_app = false
+    let cur_name = ""
+    let cur_kind = "native"
+    let cur_route = ""
+    let cur_host = ""
+    let cur_src = ""
+    let cur_image = ""
+    let cur_pol = policy.SandboxPolicy.default_strict()
+
+    let raw = std.bytes.of_str(text)
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let nl = pos
+        while nl < raw.len() && raw[nl] != 10u8 { nl = nl + 1u64 }
+        let line = trim_ascii(strip_comment(raw[pos..nl]))
+        pos = if nl < raw.len() { nl + 1u64 } else { raw.len() }
+        if line.len() == 0u64 { continue }
+
+        let line_s = unquote_str(line)
+        if line_s == "[[app]]" {
+            if in_app {
+                if cur_name == "" { fail ManifestError { detail: "[[app]] missing required 'name'" } }
+                apps.push(AppSpec {
+                    name: cur_name.clone()
+                    kind: app_kind_from_str(cur_kind)
+                    route_prefix: cur_route.clone()
+                    host_match: cur_host.clone()
+                    src_path: cur_src.clone()
+                    image_path: cur_image.clone()
+                    pol: clone_policy(cur_pol)
+                })
+            }
+            in_app = true
+            cur_name = ""
+            cur_kind = "native"
+            cur_route = ""
+            cur_host = ""
+            cur_src = ""
+            cur_image = ""
+            cur_pol = policy.SandboxPolicy.default_strict()
+            cur_pol.timeout_ms = default_timeout_ms
+            continue
+        }
+
+        // Split key = value
+        let eq: u64 = line.len()
+        for i in 0u64..line.len() {
+            if line[i] == 61u8 { eq = i; break }
+        }
+        if eq == 0u64 || eq + 1u64 >= line.len() { continue }
+        let key = unquote_str(line[0u64..eq])
+        let val = unquote_str(line[(eq + 1u64)..line.len()])
+
+        if !in_app {
+            if key == "bind" { bind = val }
+            else if key == "port" {
+                if parse_u64_strict(val) is .Some(v) {
+                    if v > 0u64 && v <= 65535u64 { port = v.to_u16() }
+                }
+            } else if key == "kv_backend" { kv_url = val }
+            else if key == "lua_guest" { lua_guest = val }
+            else if key == "wasm_guest" { wasm_guest = val }
+            else if key == "timeout_ms" {
+                if parse_u64_strict(val) is .Some(v) { default_timeout_ms = v }
+            }
+        } else {
+            if key == "name" { cur_name = val }
+            else if key == "kind" { cur_kind = val }
+            else if key == "route" { cur_route = val }
+            else if key == "host" { cur_host = val }
+            else if key == "src" { cur_src = val }
+            else if key == "image" { cur_image = val }
+            else if key == "timeout_ms" {
+                if parse_u64_strict(val) is .Some(v) { cur_pol.timeout_ms = v }
+            } else if key == "allow_clock" { cur_pol.allow_clock = (val == "true") }
+            else if key == "allow_random" { cur_pol.allow_random = (val == "true") }
+            else if key == "allow_kv" { cur_pol.allow_kv = (val == "true") }
+            else if key == "allow_http_host" {
+                cur_pol.allow_http = true
+                cur_pol.allowed_http_hosts.push(move val)
+            }
+        }
+    }
+
+    if in_app {
+        if cur_name == "" { fail ManifestError { detail: "[[app]] missing required 'name'" } }
+        apps.push(AppSpec {
+            name: cur_name.clone()
+            kind: app_kind_from_str(cur_kind)
+            route_prefix: cur_route.clone()
+            host_match: cur_host.clone()
+            src_path: cur_src.clone()
+            image_path: cur_image.clone()
+            pol: clone_policy(cur_pol)
+        })
+    }
+
+    if apps.len() == 0u64 {
+        fail ManifestError { detail: "manifest must declare at least one [[app]]" }
+    }
+
+    let kv_backend: Option<kvclient.BackendConfig> = if kv_url != "" {
+        let parsed = try {
+            kvclient.BackendConfig.parse_url(kv_url, "")?
+        } catch {
+            kvclient.Error { detail } => fail ManifestError { detail: detail }
+        }
+        .Some(move parsed)
+    } else {
+        .None
+    }
+
+    Config {
+        bind: bind
+        port: port
+        image_path: ""
+        lua_guest_path: lua_guest
+        wasm_guest_path: wasm_guest
+        pol: policy.SandboxPolicy.default_strict()
+        kv_backend: move kv_backend
+        secrets: move secrets
+        apps: move apps
+    }
+}
