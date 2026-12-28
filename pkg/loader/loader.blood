@@ -189,7 +189,7 @@ priv fn finalize_plan(
         }
         if s.gpa < abi.BOOT_INFO_GPA + abi.BOOT_INFO_SIZE {
             fail LoadError {
-                detail: "segment '${s.label}' at 0x${s.gpa} overlaps null guard or boot_info (< 0x20000)"
+                detail: "segment '${s.label}' at ${abi.hex_u64(s.gpa)} overlaps null guard or boot_info (< 0x20000)"
             }
         }
         if s.gpa > 0x0000_FFFF_0000_0000u64 || s.size > 0x1000_0000u64 {

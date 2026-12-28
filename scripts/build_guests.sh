@@ -21,12 +21,10 @@ build_one() {
             -I "${ROOT_DIR}/sdk" \
             "${src}" -o "${OUT_DIR}/${name}.bin"
     else
-        # Linux freestanding static ELF64 at 0x20000 with strict 16 KB W^X segment alignment
+        # Linux freestanding static ELF64 using sdk/petard_linux.ld (strict 16 KB W^X segments >= 0x20000)
         "${CC}" -O2 -mno-red-zone -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
             -fno-asynchronous-unwind-tables -nostdlib -static \
-            -Wl,-e,petard_entry -Wl,-Ttext=0x20000 \
-            -Wl,-z,common-page-size=0x4000 -Wl,-z,max-page-size=0x4000 \
-            -Wl,-z,separate-code -Wl,-z,noexecstack -Wl,--build-id=none \
+            -Wl,-T,"${ROOT_DIR}/sdk/petard_linux.ld" -Wl,--build-id=none \
             -I "${ROOT_DIR}/sdk" \
             "${src}" -o "${OUT_DIR}/${name}.bin"
     fi
