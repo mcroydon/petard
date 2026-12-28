@@ -142,6 +142,18 @@ uint64_t petard_hv_create(int32_t *out_err) {
         close(kvm_fd);
         return 0;
     }
+#if defined(__x86_64__)
+    /* Expose host supported CPUID (LM, NX, SSE/FXSR) so KVM_SET_SREGS accepts EFER.NXE & CR4.OSFXSR */
+    struct {
+        struct kvm_cpuid2 hdr;
+        struct kvm_cpuid_entry2 entries[128];
+    } cpuid;
+    memset(&cpuid, 0, sizeof(cpuid));
+    cpuid.hdr.nent = 128;
+    if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, &cpuid.hdr) == 0) {
+        (void)ioctl(vcpu_fd, KVM_SET_CPUID2, &cpuid.hdr);
+    }
+#endif
     int mmap_sz = ioctl(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0);
     if (mmap_sz <= 0) {
         if (out_err) *out_err = -errno;
