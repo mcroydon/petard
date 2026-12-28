@@ -1,0 +1,465 @@
+/// Workers HTTP v2 envelope builder, structured `PTHTTP01` response parser,
+/// and jailed static asset serving (`kind = "static"` & `blood-web` `ASSET` actions).
+namespace daemon
+
+/// Splits a raw HTTP request-target (e.g. `"/api/items?page=2"`) into `(path, query)`.
+pub fn split_target(raw_target: str) -> (str, str) {
+    let b = std.bytes.of_str(raw_target)
+    for i in 0u64..b.len() {
+        if b[i] == 63u8 {
+            let p = bytes_lossy(b[0u64..i])
+            let q = if i + 1u64 < b.len() { bytes_lossy(b[(i + 1u64)..b.len()]) } else { "" }
+            return (p, q)
+        }
+    }
+    (raw_target.clone(), "")
+}
+
+/// Maps an HTTP status code to a standard HTTP/1.1 reason-phrase status line.
+pub fn status_line_for_code(code: u32) -> str {
+    if code == 200u32 { "200 OK" }
+    else if code == 201u32 { "201 Created" }
+    else if code == 202u32 { "202 Accepted" }
+    else if code == 204u32 { "204 No Content" }
+    else if code == 301u32 { "301 Moved Permanently" }
+    else if code == 302u32 { "302 Found" }
+    else if code == 303u32 { "303 See Other" }
+    else if code == 304u32 { "304 Not Modified" }
+    else if code == 307u32 { "307 Temporary Redirect" }
+    else if code == 308u32 { "308 Permanent Redirect" }
+    else if code == 400u32 { "400 Bad Request" }
+    else if code == 401u32 { "401 Unauthorized" }
+    else if code == 403u32 { "403 Forbidden" }
+    else if code == 404u32 { "404 Not Found" }
+    else if code == 405u32 { "405 Method Not Allowed" }
+    else if code == 409u32 { "409 Conflict" }
+    else if code == 413u32 { "413 Content Too Large" }
+    else if code == 422u32 { "422 Unprocessable Entity" }
+    else if code == 429u32 { "429 Too Many Requests" }
+    else if code == 500u32 { "500 Internal Server Error" }
+    else if code == 502u32 { "502 Bad Gateway" }
+    else if code == 503u32 { "503 Service Unavailable" }
+    else if code >= 100u32 && code <= 599u32 { "${code} Status" }
+    else { "200 OK" }
+}
+
+/// Extracts sanitized `Name: Value\n` header lines from a raw HTTP/1.1 header section
+/// (skipping the request line).
+pub fn extract_headers_block(raw_headers: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_headers.len())
+    // Skip first line (request line)
+    let pos: u64 = 0u64
+    while pos < raw_headers.len() && raw_headers[pos] != 10u8 { pos = pos + 1u64 }
+    if pos < raw_headers.len() { pos = pos + 1u64 }
+
+    while pos < raw_headers.len() {
+        let start = pos
+        while pos < raw_headers.len() && raw_headers[pos] != 10u8 { pos = pos + 1u64 }
+        let end = pos
+        if end > start && raw_headers[end - 1u64] == 13u8 { end = end - 1u64 }
+        if pos < raw_headers.len() { pos = pos + 1u64 }
+        if end <= start { break }
+        // Only copy lines containing ':'
+        let has_colon = for i in start..end {
+            if raw_headers[i] == 58u8 { break true }
+        } else {
+            false
+        }
+        if has_colon {
+            for i in start..end {
+                let c = raw_headers[i]
+                if c != 13u8 && c != 10u8 && c != 0u8 {
+                    out.push_byte(c)
+                }
+            }
+            out.push_byte(10u8)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Request metadata passed to a Lua or Wasm worker via the `PTWKR02` envelope.
+pub struct WorkerRequest {
+    pub method: str
+    pub host: str
+    pub path: str
+    pub query: str
+    pub headers_block: str
+}
+
+/// Builds the `PTWKR02` Workers HTTP request envelope for Lua & Wasm guests:
+/// `PTWKR02\n<payload_len>\n<method>\n<host>\n<path>\n<query>\n<headers_len>\n<body_len>\n<payload><headers><body...>`
+pub fn build_worker_envelope(payload: [u8], req: WorkerRequest, body: [u8]) -> Vec<u8> {
+    let hblk = std.bytes.of_str(req.headers_block)
+    let hdr = "PTWKR02\n${payload.len()}\n${req.method}\n${req.host}\n${req.path}\n${req.query}\n${hblk.len()}\n${body.len()}\n"
+    let hb = std.bytes.of_str(hdr)
+    let out = Vec.with_capacity<u8>(hb.len() + payload.len() + hblk.len() + body.len())
+    for i in 0u64..hb.len() { out.push(hb[i]) }
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    for i in 0u64..hblk.len() { out.push(hblk[i]) }
+    for i in 0u64..body.len() { out.push(body[i]) }
+    out
+}
+
+/// Decoded structured worker HTTP response (`PTHTTP01` wire format) or raw stdout.
+pub enum WorkerRespKind {
+    Raw
+    Http {
+        status_code: u32
+        content_type: str
+        extra_headers: str
+        body_offset: u64
+    }
+    Asset {
+        immutable: bool
+        noindex: bool
+        extra_headers: str
+    }
+}
+
+priv fn eq_ascii_ci(a: [u8], b_lc: str) -> bool {
+    let b = std.bytes.of_str(b_lc)
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let c = a[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != b[i] { return false }
+    }
+    true
+}
+
+priv fn is_hop_by_hop_header(name: [u8]) -> bool {
+    eq_ascii_ci(name, "content-length")
+        || eq_ascii_ci(name, "transfer-encoding")
+        || eq_ascii_ci(name, "connection")
+        || eq_ascii_ci(name, "keep-alive")
+}
+
+priv fn is_valid_hdr_token(b: [u8]) -> bool {
+    if b.len() == 0u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c <= 32u8 || c >= 127u8 || c == 58u8 { return false }
+    }
+    true
+}
+
+priv fn sanitize_hdr_val(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let s: u64 = 0u64
+    while s < b.len() && (b[s] == 32u8 || b[s] == 9u8) { s = s + 1u64 }
+    let e: u64 = b.len()
+    while e > s && (b[e - 1u64] == 32u8 || b[e - 1u64] == 9u8 || b[e - 1u64] == 13u8) { e = e - 1u64 }
+    for i in s..e {
+        let c = b[i]
+        if c >= 32u8 && c != 127u8 { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses optional `PTHTTP01\n...` structured response emitted by a worker.
+/// Falls back to `.Raw` for plain stdout workers (100% backward-compatible with v0.1/v0.2).
+pub fn parse_worker_output(output: [u8]) -> WorkerRespKind {
+    let magic = std.bytes.of_str("PTHTTP01\n")
+    if output.len() < magic.len() { return .Raw }
+    for i in 0u64..magic.len() {
+        if output[i] != magic[i] { return .Raw }
+    }
+
+    let pos = magic.len()
+    let line_end = pos
+    while line_end < output.len() && output[line_end] != 10u8 { line_end = line_end + 1u64 }
+    let head_line = output[pos..line_end]
+    pos = if line_end < output.len() { line_end + 1u64 } else { output.len() }
+
+    let is_asset = head_line.len() >= 5u64
+        && head_line[0u64] == 65u8
+        && head_line[1u64] == 83u8
+        && head_line[2u64] == 83u8
+        && head_line[3u64] == 69u8
+        && head_line[4u64] == 84u8
+
+    let asset_imm = false
+    let asset_noindex = false
+    let status_code: u32 = 200u32
+
+    if is_asset {
+        // Format: "ASSET <imm:0|1> <noindex:0|1>"
+        if head_line.len() >= 7u64 && head_line[6u64] == 49u8 { asset_imm = true }
+        if head_line.len() >= 9u64 && head_line[8u64] == 49u8 { asset_noindex = true }
+    } else {
+        let parsed = parse_u64_ascii(head_line)
+        if parsed >= 100u64 && parsed <= 599u64 {
+            status_code = parsed.to_u32()
+        }
+    }
+
+    let content_type = ""
+    let extra = std.bytes.Bytes.with_capacity(256u64)
+
+    while pos < output.len() {
+        let lstart = pos
+        while pos < output.len() && output[pos] != 10u8 { pos = pos + 1u64 }
+        let lend = pos
+        if lend > lstart && output[lend - 1u64] == 13u8 { lend = lend - 1u64 }
+        if pos < output.len() { pos = pos + 1u64 }
+        if lend <= lstart { break }
+
+        // Accept either "H:Name: Value" or "Name: Value"
+        let hstart = lstart
+        if lend - lstart >= 2u64 && output[lstart] == 72u8 && output[lstart + 1u64] == 58u8 {
+            hstart = lstart + 2u64
+        }
+        let colon = lend
+        for i in hstart..lend {
+            if output[i] == 58u8 { colon = i; break }
+        }
+        if colon > hstart && colon < lend {
+            let name_b = output[hstart..colon]
+            let val_b = output[(colon + 1u64)..lend]
+            if is_valid_hdr_token(name_b) && !is_hop_by_hop_header(name_b) {
+                let clean_val = sanitize_hdr_val(val_b)
+                if eq_ascii_ci(name_b, "content-type") {
+                    content_type = clean_val
+                } else {
+                    let clean_name = bytes_lossy(name_b)
+                    extra.push_bytes(std.bytes.of_str("${clean_name}: ${clean_val}\r\n"))
+                }
+            }
+        }
+    }
+
+    let extra_s = std.text.from_utf8_lossy(extra.view_of())
+    if is_asset {
+        .Asset {
+            immutable: asset_imm
+            noindex: asset_noindex
+            extra_headers: extra_s
+        }
+    } else {
+        .Http {
+            status_code: status_code
+            content_type: content_type
+            extra_headers: extra_s
+            body_offset: pos
+        }
+    }
+}
+
+priv fn ends_with_ci(s: str, suffix_lc: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(suffix_lc)
+    if sb.len() < pb.len() { return false }
+    let off = sb.len() - pb.len()
+    for i in 0u64..pb.len() {
+        let c = sb[off + i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != pb[i] { return false }
+    }
+    true
+}
+
+/// Maps a static asset filename to its standard MIME Content-Type.
+pub fn mime_for_path(path: str) -> str {
+    if ends_with_ci(path, ".html") || ends_with_ci(path, ".htm") { "text/html; charset=utf-8" }
+    else if ends_with_ci(path, ".css") { "text/css; charset=utf-8" }
+    else if ends_with_ci(path, ".js") || ends_with_ci(path, ".mjs") { "application/javascript; charset=utf-8" }
+    else if ends_with_ci(path, ".wasm") { "application/wasm" }
+    else if ends_with_ci(path, ".json") || ends_with_ci(path, ".map") { "application/json; charset=utf-8" }
+    else if ends_with_ci(path, ".svg") { "image/svg+xml" }
+    else if ends_with_ci(path, ".png") { "image/png" }
+    else if ends_with_ci(path, ".jpg") || ends_with_ci(path, ".jpeg") { "image/jpeg" }
+    else if ends_with_ci(path, ".webp") { "image/webp" }
+    else if ends_with_ci(path, ".gif") { "image/gif" }
+    else if ends_with_ci(path, ".ico") { "image/x-icon" }
+    else if ends_with_ci(path, ".woff2") { "font/woff2" }
+    else if ends_with_ci(path, ".woff") { "font/woff" }
+    else if ends_with_ci(path, ".txt") { "text/plain; charset=utf-8" }
+    else if ends_with_ci(path, ".xml") { "application/xml; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { .Some(c - 48u8) }
+    else if c >= 65u8 && c <= 70u8 { .Some(c - 55u8) }
+    else if c >= 97u8 && c <= 102u8 { .Some(c - 87u8) }
+    else { .None }
+}
+
+/// Validates and normalizes an HTTP request path against a static mount `route_prefix`.
+/// Rejects path traversal (`..`, `.`), backslashes, NUL bytes, and control characters.
+pub fn sanitize_rel_path(req_path: str, route_prefix: str) -> Option<str> {
+    let raw_s = if route_prefix != "" && route_prefix != "/" && starts_with(req_path, route_prefix) {
+        let rb = std.bytes.of_str(req_path)
+        let pb = std.bytes.of_str(route_prefix)
+        bytes_lossy(rb[pb.len()..rb.len()])
+    } else {
+        req_path.clone()
+    }
+
+    // Percent-decode into clean UTF-8 bytes while rejecting NUL/backslash/control chars
+    let src = std.bytes.of_str(raw_s)
+    let dec = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let c = src[i]
+        if c == 37u8 {
+            if i + 2u64 >= src.len() { return .None }
+            let h1 = match hex_val(src[i + 1u64]) { .Some(v) => v, .None => return .None }
+            let h2 = match hex_val(src[i + 2u64]) { .Some(v) => v, .None => return .None }
+            let dc = (h1 * 16u8) + h2
+            if dc < 32u8 || dc == 92u8 || dc == 127u8 { return .None }
+            dec.push_byte(dc)
+            i = i + 3u64
+        } else {
+            if c < 32u8 || c == 92u8 || c == 127u8 { return .None }
+            dec.push_byte(c)
+            i = i + 1u64
+        }
+    }
+
+    let dv = dec.view_of()
+    let out = std.bytes.Bytes.with_capacity(dv.len())
+    let seg_start: u64 = 0u64
+    let first_seg = true
+    let trailing_slash = dv.len() > 1u64 && dv[dv.len() - 1u64] == 47u8
+
+    for k in 0u64..(dv.len() + 1u64) {
+        let is_sep = (k == dv.len()) || (dv[k] == 47u8)
+        if is_sep {
+            let seg = dv[seg_start..k]
+            if seg.len() > 0u64 {
+                if (seg.len() == 1u64 && seg[0u64] == 46u8)
+                    || (seg.len() == 2u64 && seg[0u64] == 46u8 && seg[1u64] == 46u8)
+                {
+                    return .None
+                }
+                if !first_seg { out.push_byte(47u8) }
+                for j in 0u64..seg.len() { out.push_byte(seg[j]) }
+                first_seg = false
+            }
+            seg_start = k + 1u64
+        }
+    }
+
+    if trailing_slash && out.len() > 0u64 {
+        out.push_byte(47u8)
+    }
+    let clean = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(clean)
+}
+
+priv fn has_file_extension(rel: str) -> bool {
+    let b = std.bytes.of_str(rel)
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 47u8 { return false }
+        if b[i] == 46u8 { return true }
+    }
+    false
+}
+
+priv fn query_has_version(query: str) -> bool {
+    starts_with(query, "v=") || query == "v"
+}
+
+priv fn join_root(root_dir: str, rel: str) -> str {
+    let rb = std.bytes.of_str(root_dir)
+    if rb.len() > 0u64 && rb[rb.len() - 1u64] == 47u8 {
+        "${root_dir}${rel}"
+    } else {
+        "${root_dir}/${rel}"
+    }
+}
+
+/// Parameters for serving a jailed static asset response.
+pub struct StaticRequest {
+    pub method: str
+    pub root_dir: str
+    pub req_path: str
+    pub req_query: str
+    pub route_prefix: str
+    pub app_name: str
+    pub extra_headers: str
+    pub spa_fallback: bool
+    pub immutable_hint: bool
+    pub noindex: bool
+}
+
+/// Serves a static file from `sreq.root_dir` for `sreq.req_path` with safe path containment,
+/// MIME typing, `Cache-Control`, and `404.html` fallback. Returns `true` if served (200).
+pub fn send_static_response(fd: std.os.Fd, sreq: StaticRequest) -> bool needs { std.sys.Fs, std.sys.Net } {
+    if sreq.method != "GET" && sreq.method != "HEAD" {
+        send_http(fd, "405 Method Not Allowed", "text/plain; charset=utf-8", std.bytes.of_str("method not allowed\n"))
+        return false
+    }
+    if sreq.root_dir == "" {
+        send_http(fd, "404 Not Found", "text/plain; charset=utf-8", std.bytes.of_str("no assets_dir configured\n"))
+        return false
+    }
+
+    let rel = match sanitize_rel_path(sreq.req_path, sreq.route_prefix) {
+        .Some(r) => r
+        .None => {
+            send_http(fd, "400 Bad Request", "text/plain; charset=utf-8", std.bytes.of_str("invalid path\n"))
+            return false
+        }
+    }
+
+    let max_asset: u64 = 16u64 * 1024u64 * 1024u64
+    let candidates = Vec.new<str>()
+    if rel == "" {
+        candidates.push("index.html")
+    } else if ends_with_ci(rel, "/") {
+        candidates.push("${rel}index.html")
+    } else {
+        candidates.push(rel.clone())
+        candidates.push("${rel}/index.html")
+        candidates.push("${rel}.html")
+        if sreq.spa_fallback && !has_file_extension(rel) {
+            candidates.push("index.html")
+        }
+    }
+
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i]
+        let full = join_root(sreq.root_dir, cand)
+        if read_file_vec(full, max_asset) is .Some(data) {
+            let mime = mime_for_path(cand)
+            let is_imm = (sreq.immutable_hint || starts_with(cand, "assets/") || starts_with(cand, "fonts/") || query_has_version(sreq.req_query))
+                && !ends_with_ci(cand, ".html")
+            let cc = if is_imm {
+                "public, max-age=31536000, immutable"
+            } else if ends_with_ci(cand, ".html") {
+                "public, max-age=0, must-revalidate"
+            } else {
+                "public, max-age=300"
+            }
+            let robots = if sreq.noindex { "X-Robots-Tag: noindex\r\n" } else { "" }
+            let hdrs = "Cache-Control: ${cc}\r\nX-Content-Type-Options: nosniff\r\nX-Petard-App: ${sreq.app_name}\r\nX-Petard-Asset: 1\r\n${robots}${sreq.extra_headers}"
+            if sreq.method == "HEAD" {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}\r\nContent-Length: ${data.len()}\r\nConnection: close\r\nServer: petard/${abi.PETARD_VERSION}\r\n${hdrs}\r\n"
+                let _ = try { std.sys.Net.send(fd, std.bytes.of_str(head))?; true } catch { std.sys.IoError { .. } => false }
+            } else {
+                send_http_extra(fd, "200 OK", mime, hdrs, data)
+            }
+            return true
+        }
+    }
+
+    // Serve custom 404.html if present in root_dir
+    let not_found_path = join_root(sreq.root_dir, "404.html")
+    if read_file_vec(not_found_path, max_asset) is .Some(nf_data) {
+        let hdrs = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Petard-App: ${sreq.app_name}\r\n${sreq.extra_headers}"
+        if sreq.method == "HEAD" {
+            let head = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${nf_data.len()}\r\nConnection: close\r\nServer: petard/${abi.PETARD_VERSION}\r\n${hdrs}\r\n"
+            let _ = try { std.sys.Net.send(fd, std.bytes.of_str(head))?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            send_http_extra(fd, "404 Not Found", "text/html; charset=utf-8", hdrs, nf_data)
+        }
+    } else {
+        send_http(fd, "404 Not Found", "text/plain; charset=utf-8", std.bytes.of_str("not found\n"))
+    }
+    false
+}

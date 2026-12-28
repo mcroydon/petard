@@ -15,11 +15,13 @@ pub enum AppKind {
     Native
     Lua
     Wasm
+    Static
 }
 
 pub fn app_kind_from_str(s: str) -> AppKind {
     if s == "lua" { .Lua }
     else if s == "wasm" { .Wasm }
+    else if s == "static" { .Static }
     else { .Native }
 }
 
@@ -28,6 +30,7 @@ pub fn app_kind_name(k: AppKind) -> str {
         .Native => "native"
         .Lua => "lua"
         .Wasm => "wasm"
+        .Static => "static"
     }
 }
 
@@ -59,6 +62,8 @@ pub struct AppSpec {
     pub host_match: str
     pub src_path: str
     pub image_path: str
+    pub assets_dir: str
+    pub spa_fallback: bool
     pub pol: policy.SandboxPolicy
 }
 
@@ -86,6 +91,8 @@ pub struct LoadedApp {
     pub guest_image_path: str
     pub guest_image_bytes: Vec<u8>
     pub payload: Vec<u8>
+    pub assets_dir: str
+    pub spa_fallback: bool
     pub kv_namespace: str
     pub pol: policy.SandboxPolicy
     pub runs: u64
@@ -131,6 +138,23 @@ priv linear struct HotVm {
 priv fn HotVm.close(move h: HotVm) needs { hv.Sys } {
     let HotVm { sb, .. } = move h
     petard.Sandbox.close(move sb)
+}
+
+priv fn clear_hot_vec(mut v: Vec<HotVm>) needs { hv.Sys } {
+    while v.len() > 0u64 {
+        try {
+            let vm = v.pop()?
+            HotVm.close(move vm)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+}
+
+priv fn consume_hot_vec(move v: Vec<HotVm>) needs { hv.Sys } {
+    for vm in move v {
+        HotVm.close(move vm)
+    }
 }
 
 priv fn json_esc(s: str) -> str {
@@ -252,16 +276,6 @@ priv fn read_file_vec(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.
     let out = Vec.with_capacity<u8>(v.len())
     for i in 0u64..v.len() { out.push(v[i]) }
     .Some(out)
-}
-
-priv fn build_lua_envelope(script: [u8], method: str, path: str, body: [u8]) -> Vec<u8> {
-    let hdr = "PTWKR01\n${script.len()}\n${method}\n${path}\n${body.len()}\n"
-    let hb = std.bytes.of_str(hdr)
-    let out = Vec.with_capacity<u8>(hb.len() + script.len() + body.len())
-    for i in 0u64..hb.len() { out.push(hb[i]) }
-    for i in 0u64..script.len() { out.push(script[i]) }
-    for i in 0u64..body.len() { out.push(body[i]) }
-    out
 }
 
 priv fn match_app_route(apps: [LoadedApp], host_hdr: str, path: str) -> Option<u64> {
@@ -392,27 +406,36 @@ pub fn serve(move config: Config) -> i32 needs {
             host_match: ""
             src_path: ""
             image_path: config.image_path.clone()
+            assets_dir: ""
+            spa_fallback: false
             pol: clone_policy(config.pol)
         })
     }
 
     // Load all app guest binaries and script/Wasm payloads into memory
     let apps = Vec.new<LoadedApp>()
+    let first_vm_idx: Option<u64> = .None
     for s in move specs {
         let gpath = match s.kind {
             .Native => s.image_path.clone()
             .Lua => if s.image_path != "" { s.image_path.clone() } else { config.lua_guest_path.clone() }
             .Wasm => if s.image_path != "" { s.image_path.clone() } else { config.wasm_guest_path.clone() }
+            .Static => ""
         }
-        let gbytes = match read_file_vec(gpath, 32u64 * 1024u64 * 1024u64) {
-            .Some(b) => b
-            .None => {
-                std.sys.Stdio.eprintln("petard daemon: cannot read guest image '${gpath}' for app '${s.name}'")
-                return 1i32
+        let gbytes = if s.kind == .Static {
+            Vec.new<u8>()
+        } else {
+            match read_file_vec(gpath, 32u64 * 1024u64 * 1024u64) {
+                .Some(b) => b
+                .None => {
+                    std.sys.Stdio.eprintln("petard daemon: cannot read guest image '${gpath}' for app '${s.name}'")
+                    return 1i32
+                }
             }
         }
         let payload = match s.kind {
             .Native => Vec.new<u8>()
+            .Static => Vec.new<u8>()
             .Lua => {
                 match read_file_vec(s.src_path, 1024u64 * 1024u64) {
                     .Some(b) => b
@@ -433,11 +456,14 @@ pub fn serve(move config: Config) -> i32 needs {
             }
         }
         let pol = s.pol
-        if s.kind == .Wasm && pol.heap_size < 2560u64 * 1024u64 {
-            pol.heap_size = 2560u64 * 1024u64
-            if pol.max_memory_bytes < 4096u64 * 1024u64 {
-                pol.max_memory_bytes = 4096u64 * 1024u64
-            }
+        if s.kind == .Wasm {
+            let need_heap = if payload.len() > 32768u64 { 6144u64 * 1024u64 } else { 2560u64 * 1024u64 }
+            let need_max = if payload.len() > 32768u64 { 8192u64 * 1024u64 } else { 4096u64 * 1024u64 }
+            if pol.heap_size < need_heap { pol.heap_size = need_heap }
+            if pol.max_memory_bytes < need_max { pol.max_memory_bytes = need_max }
+        }
+        if s.kind != .Static && first_vm_idx is .None {
+            first_vm_idx = .Some(apps.len())
         }
         let ns = "petard:${s.name}:"
         apps.push(LoadedApp {
@@ -448,6 +474,8 @@ pub fn serve(move config: Config) -> i32 needs {
             guest_image_path: gpath
             guest_image_bytes: gbytes
             payload: payload
+            assets_dir: s.assets_dir
+            spa_fallback: s.spa_fallback
             kv_namespace: ns
             pol: pol
             runs: 0u64
@@ -458,14 +486,19 @@ pub fn serve(move config: Config) -> i32 needs {
 
     let is_unix = config.unix_path != ""
 
-    // Pre-warm first app's hardware VM + snapshot immediately
-    let hot = try {
-        load_hot_vm(apps[0u64])?
-    } catch {
-        petard.SandboxError { detail } => {
-            std.sys.Stdio.eprintln("petard daemon: initial VM load failed: ${detail}")
-            return 1i32
+    // Pre-warm first compute app's hardware VM + snapshot immediately (if any non-static apps exist)
+    let hot = Vec.with_capacity<HotVm>(1u64)
+    if first_vm_idx is .Some(vidx) {
+        let loaded = try {
+            load_hot_vm(apps[vidx])?
+        } catch {
+            petard.SandboxError { detail } => {
+                consume_hot_vec(move hot)
+                std.sys.Stdio.eprintln("petard daemon: initial VM load failed: ${detail}")
+                return 1i32
+            }
         }
+        hot.push(move loaded)
     }
 
     let listener = if is_unix {
@@ -474,7 +507,7 @@ pub fn serve(move config: Config) -> i32 needs {
             std.sys.Unix.listen_with_mode(config.unix_path, 128i32, 0o600u32)?
         } catch {
             std.sys.IoError { .. } => {
-                HotVm.close(move hot)
+                consume_hot_vec(move hot)
                 std.sys.Stdio.eprintln("petard daemon: failed to listen on unix socket '${config.unix_path}'")
                 return 1i32
             }
@@ -484,7 +517,7 @@ pub fn serve(move config: Config) -> i32 needs {
             std.sys.SocketAddr.parse_ip(config.bind, config.port)?
         } catch {
             std.Malformed { .. } => {
-                HotVm.close(move hot)
+                consume_hot_vec(move hot)
                 std.sys.Stdio.eprintln("petard daemon: invalid bind address '${config.bind}:${config.port}'")
                 return 2i32
             }
@@ -493,7 +526,7 @@ pub fn serve(move config: Config) -> i32 needs {
             std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None })?
         } catch {
             std.sys.IoError { .. } => {
-                HotVm.close(move hot)
+                consume_hot_vec(move hot)
                 std.sys.Stdio.eprintln("petard daemon: failed to listen on ${config.bind}:${config.port}")
                 return 1i32
             }
@@ -501,8 +534,8 @@ pub fn serve(move config: Config) -> i32 needs {
     }
 
     let kv_kind = if config.kv_backend is .Some(_) { "bloodkey" } else { "memory" }
-    let mapped_kb = hot.sb.plan.total_mapped_bytes / 1024u64
-    let snap_kb = hot.snap.size_bytes() / 1024u64
+    let mapped_kb: u64 = if hot.len() > 0u64 { hot[0u64].sb.plan.total_mapped_bytes / 1024u64 } else { 0u64 }
+    let snap_kb: u64 = if hot.len() > 0u64 { hot[0u64].snap.size_bytes() / 1024u64 } else { 0u64 }
     let eff_pool = if config.pool_workers > 0u64 { config.pool_workers } else { 1u64 }
     let listen_desc = if is_unix { "unix://${config.unix_path}" } else { "http://${config.bind}:${config.port}" }
     let banner = "petard daemon ${abi.PETARD_VERSION} listening on ${listen_desc} (apps=${apps.len()}, kv=${kv_kind}, worker=${config.worker_id}/${eff_pool}, mapped=${mapped_kb}KB, warm_snap=${snap_kb}KB)\n"
@@ -580,41 +613,47 @@ pub fn serve(move config: Config) -> i32 needs {
                 }
             }
             let method = if sp1 < rline.len() { bytes_lossy(rline[0u64..sp1]) } else { "" }
-            let path = if sp1 + 1u64 < sp2 { bytes_lossy(rline[(sp1 + 1u64)..sp2]) } else { "/" }
+            let raw_target = if sp1 + 1u64 < sp2 { bytes_lossy(rline[(sp1 + 1u64)..sp2]) } else { "/" }
+            let (req_path, req_query) = split_target(raw_target)
             let body_end = if hend + content_len <= raw_v.len() { hend + content_len } else { raw_v.len() }
             let body = raw_v[hend..body_end]
             let host_hdr = match parse_header_ci(raw_v[0u64..hend], "host:") {
                 .Some(h) => h
                 .None => ""
             }
+            let headers_block = extract_headers_block(raw_v[0u64..hend])
 
             // Control plane endpoints
-            if method == "GET" && path == "/health" {
+            if method == "GET" && req_path == "/health" {
                 let h_json = "{\"ok\":true,\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${apps.len()},\"kv_backend\":\"${kv_kind}\",\"worker_id\":${config.worker_id},\"pool_workers\":${eff_pool},\"mapped_kb\":${metrics.mapped_kb},\"snap_kb\":${metrics.snap_kb}}\n"
                 send_http(conn, "200 OK", "application/json", std.bytes.of_str(h_json))
-            } else if method == "GET" && path == "/v1/metrics" {
+            } else if method == "GET" && req_path == "/v1/metrics" {
                 let m_json = render_metrics_json(metrics, apps, bridge, std.sys.Clock.now(), abi.arch_name(hv.host_arch()), kv_kind, config.worker_id, eff_pool)
                 send_http(conn, "200 OK", "application/json", std.bytes.of_str("${m_json}\n"))
-            } else if method == "GET" && path == "/v1/apps" {
+            } else if method == "GET" && req_path == "/v1/apps" {
                 let a_json = render_apps_json(apps)
                 send_http(conn, "200 OK", "application/json", std.bytes.of_str("${a_json}\n"))
-            } else if method == "POST" && path == "/v1/snapshot/reset" {
+            } else if method == "POST" && req_path == "/v1/snapshot/reset" {
                 bridge.kv = Map.new<str, Vec<u8>>()
-                let ok_r = try { hot.sb.restore(hot.snap)?; true } catch { petard.SandboxError { .. } => false }
+                let ok_r = if hot.len() > 0u64 {
+                    try { hot[0u64].sb.restore(hot[0u64].snap)?; true } catch { petard.SandboxError { .. } => false }
+                } else {
+                    true
+                }
                 let msg = "{\"ok\":${ok_r},\"reset\":true}\n"
                 send_http(conn, "200 OK", "application/json", std.bytes.of_str(msg))
             } else {
                 // Resolve target worker app:
-                //   1. POST /v1/run[?raw=1]           -> app[0] (json/raw API mode)
+                //   1. POST /v1/run[?raw=1]           -> first VM app (json/raw API mode)
                 //   2. POST /v1/apps/<name>/run[?raw] -> named app (json/raw API mode)
-                //   3. Direct Workers HTTP route/Host -> matched app (returns worker stdout directly!)
+                //   3. Direct Workers HTTP route/Host -> matched app (static or HTTP worker!)
                 let target_idx: Option<u64> = .None
                 let response_mode: u32 = 0u32 // 0=json API, 1=raw API, 2=direct Workers HTTP
 
-                if method == "POST" && (path == "/v1/run" || path == "/v1/run?raw=1") {
-                    target_idx = .Some(0u64)
-                    response_mode = if path == "/v1/run?raw=1" { 1u32 } else { 0u32 }
-                } else if method == "POST" && parse_app_run_target(path) is .Some((aname, is_raw)) {
+                if method == "POST" && (raw_target == "/v1/run" || raw_target == "/v1/run?raw=1") {
+                    target_idx = first_vm_idx
+                    response_mode = if raw_target == "/v1/run?raw=1" { 1u32 } else { 0u32 }
+                } else if method == "POST" && parse_app_run_target(raw_target) is .Some((aname, is_raw)) {
                     for k in 0u64..apps.len() {
                         if apps[k].name == aname {
                             target_idx = .Some(k)
@@ -622,7 +661,7 @@ pub fn serve(move config: Config) -> i32 needs {
                             break
                         }
                     }
-                } else if match_app_route(apps, host_hdr, path) is .Some(idx) {
+                } else if match_app_route(apps, host_hdr, req_path) is .Some(idx) {
                     target_idx = .Some(idx)
                     response_mode = 2u32
                 }
@@ -632,127 +671,169 @@ pub fn serve(move config: Config) -> i32 needs {
                         send_http(conn, "404 Not Found", "application/json", std.bytes.of_str("{\"error\":\"not_found\"}\n"))
                     }
                     .Some(idx) => {
-                        let t0 = std.sys.Clock.now()
-                        // Swap hardware VM only if this app uses a different guest binary
-                        let vm_ready = if hot.guest_image_path != apps[idx].guest_image_path {
-                            HotVm.close(move hot)
-                            let swapped_res = try {
-                                hot = load_hot_vm(apps[idx])?
-                                metrics.vm_swaps = metrics.vm_swaps + 1u64
-                                metrics.mapped_kb = hot.sb.plan.total_mapped_bytes / 1024u64
-                                metrics.snap_kb = hot.snap.size_bytes() / 1024u64
+                        if apps[idx].kind == .Static {
+                            let ok_st = send_static_response(conn, StaticRequest {
+                                method: method.clone()
+                                root_dir: apps[idx].assets_dir.clone()
+                                req_path: req_path.clone()
+                                req_query: req_query.clone()
+                                route_prefix: apps[idx].route_prefix.clone()
+                                app_name: apps[idx].name.clone()
+                                extra_headers: ""
+                                spa_fallback: apps[idx].spa_fallback
+                                immutable_hint: false
+                                noindex: false
+                            })
+                            apps[idx].runs = apps[idx].runs + 1u64
+                            if ok_st { apps[idx].ok_runs = apps[idx].ok_runs + 1u64 }
+                        } else {
+                            let t0 = std.sys.Clock.now()
+                            // Swap hardware VM only if this app uses a different guest binary
+                            let need_swap = if hot.len() > 0u64 {
+                                hot[0u64].guest_image_path != apps[idx].guest_image_path
+                            } else {
                                 true
-                            } catch {
-                                petard.SandboxError { .. } => {
-                                    // Re-warm fallback app 0 so hot always holds a valid linear HotVm
-                                    hot = try {
-                                        load_hot_vm(apps[0u64])?
-                                    } catch {
-                                        petard.SandboxError { detail } => {
-                                            std.sys.Stdio.eprintln("petard daemon: fatal VM reload error: ${detail}")
-                                            let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
-                                            let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
-                                            return 1i32
+                            }
+                            let vm_ready = if need_swap {
+                                clear_hot_vec(mut hot)
+                                try {
+                                    let loaded_vm = load_hot_vm(apps[idx])?
+                                    metrics.vm_swaps = metrics.vm_swaps + 1u64
+                                    metrics.mapped_kb = loaded_vm.sb.plan.total_mapped_bytes / 1024u64
+                                    metrics.snap_kb = loaded_vm.snap.size_bytes() / 1024u64
+                                    hot.push(move loaded_vm)
+                                    true
+                                } catch {
+                                    petard.SandboxError { .. } => false
+                                }
+                            } else {
+                                try { hot[0u64].sb.restore(hot[0u64].snap)?; true } catch { petard.SandboxError { .. } => false }
+                            }
+                            let t1 = std.sys.Clock.now()
+
+                            if !vm_ready {
+                                send_http(conn, "500 Internal Server Error", "application/json", std.bytes.of_str("{\"ok\":false,\"status\":\"restore_failed\"}\n"))
+                            } else {
+                                let guest_input: Vec<u8> = match apps[idx].kind {
+                                    .Native => {
+                                        let v = Vec.with_capacity<u8>(body.len())
+                                        for bi in 0u64..body.len() { v.push(body[bi]) }
+                                        v
+                                    }
+                                    .Static => Vec.new<u8>()
+                                    .Lua => build_worker_envelope(apps[idx].payload, WorkerRequest { method: method.clone(), host: host_hdr.clone(), path: req_path.clone(), query: req_query.clone(), headers_block: headers_block.clone() }, body)
+                                    .Wasm => build_worker_envelope(apps[idx].payload, WorkerRequest { method: method.clone(), host: host_hdr.clone(), path: req_path.clone(), query: req_query.clone(), headers_block: headers_block.clone() }, body)
+                                }
+
+                                // Apply per-app policy and isolated KV namespace before execution!
+                                bridge.kv_namespace = apps[idx].kv_namespace.clone()
+                                hot[0u64].sb.pol = clone_policy(apps[idx].pol)
+                                let run_res: Option<petard.RunResult> = try {
+                                    .Some(hot[0u64].sb.run_with_bridge(guest_input, mut bridge)?)
+                                } catch {
+                                    petard.SandboxError { .. } => .None
+                                }
+
+                                match run_res {
+                                    .Some(res) => {
+                                        let restore_us = (t1 - t0) / 1000u64
+                                        let run_us = res.elapsed_ns / 1000u64
+                                        let total_us = restore_us + run_us
+                                        let ok = res.status.is_ok()
+                                        let lbl = res.status.label()
+
+                                        apps[idx].runs = apps[idx].runs + 1u64
+                                        if ok { apps[idx].ok_runs = apps[idx].ok_runs + 1u64 }
+                                        else { apps[idx].fault_runs = apps[idx].fault_runs + 1u64 }
+
+                                        metrics.total_runs = metrics.total_runs + 1u64
+                                        metrics.total_hypercalls = metrics.total_hypercalls + res.hypercalls
+                                        metrics.sum_total_us = metrics.sum_total_us + total_us
+                                        metrics.last_total_us = total_us
+                                        if total_us > metrics.max_total_us { metrics.max_total_us = total_us }
+                                        if ok {
+                                            metrics.ok_runs = metrics.ok_runs + 1u64
+                                        } else {
+                                            match res.status {
+                                                .Timeout => { metrics.timeout_runs = metrics.timeout_runs + 1u64 }
+                                                .UnauthorizedHostCall { .. } => { metrics.denied_runs = metrics.denied_runs + 1u64 }
+                                                _ => { metrics.fault_runs = metrics.fault_runs + 1u64 }
+                                            }
+                                        }
+
+                                        if metrics.recent.len() >= 12u64 {
+                                            let next_rec = Vec.with_capacity<RecentRun>(12u64)
+                                            for k in 1u64..metrics.recent.len() {
+                                                let prev = metrics.recent[k]
+                                                next_rec.push(RecentRun {
+                                                    id: prev.id, app: prev.app.clone(), ok: prev.ok, status: prev.status.clone(),
+                                                    restore_us: prev.restore_us, run_us: prev.run_us,
+                                                    hypercalls: prev.hypercalls, output_bytes: prev.output_bytes
+                                                })
+                                            }
+                                            metrics.recent = next_rec
+                                        }
+                                        metrics.recent.push(RecentRun {
+                                            id: metrics.total_runs
+                                            app: apps[idx].name.clone()
+                                            ok: ok
+                                            status: lbl.clone()
+                                            restore_us: restore_us
+                                            run_us: run_us
+                                            hypercalls: res.hypercalls
+                                            output_bytes: res.output.len()
+                                        })
+
+                                        if response_mode == 2u32 {
+                                            let meta_hdrs = "X-Petard-App: ${apps[idx].name}\r\nX-Petard-Restore-Us: ${restore_us}\r\nX-Petard-Run-Us: ${run_us}\r\nX-Petard-Status: ${lbl}\r\n"
+                                            if !ok {
+                                                send_http_extra(conn, "500 Internal Server Error", "text/plain; charset=utf-8", meta_hdrs, res.output)
+                                            } else {
+                                                match parse_worker_output(res.output) {
+                                                    .Raw => {
+                                                        send_http_extra(conn, "200 OK", "text/plain; charset=utf-8", meta_hdrs, res.output)
+                                                    }
+                                                    .Http { status_code, content_type, extra_headers, body_offset } => {
+                                                        let st_line = status_line_for_code(status_code)
+                                                        let ct = if content_type != "" { content_type } else { "text/plain; charset=utf-8" }
+                                                        let body_slice = if body_offset <= res.output.len() { res.output[body_offset..res.output.len()] } else { res.output[0u64..0u64] }
+                                                        let all_hdrs = "${extra_headers}${meta_hdrs}"
+                                                        if method == "HEAD" {
+                                                            let head = "HTTP/1.1 ${st_line}\r\nContent-Type: ${ct}\r\nContent-Length: ${body_slice.len()}\r\nConnection: close\r\nServer: petard/${abi.PETARD_VERSION}\r\n${all_hdrs}\r\n"
+                                                            let _ = try { std.sys.Net.send(conn, std.bytes.of_str(head))?; true } catch { std.sys.IoError { .. } => false }
+                                                        } else {
+                                                            send_http_extra(conn, st_line, ct, all_hdrs, body_slice)
+                                                        }
+                                                    }
+                                                    .Asset { immutable, noindex, extra_headers } => {
+                                                        let _ = send_static_response(conn, StaticRequest {
+                                                            method: method.clone()
+                                                            root_dir: apps[idx].assets_dir.clone()
+                                                            req_path: req_path.clone()
+                                                            req_query: req_query.clone()
+                                                            route_prefix: apps[idx].route_prefix.clone()
+                                                            app_name: apps[idx].name.clone()
+                                                            extra_headers: "${extra_headers}${meta_hdrs}"
+                                                            spa_fallback: apps[idx].spa_fallback
+                                                            immutable_hint: immutable
+                                                            noindex: noindex
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        } else if response_mode == 1u32 {
+                                            let st = if ok { "200 OK" } else { "422 Unprocessable Entity" }
+                                            send_http(conn, st, "application/octet-stream", res.output)
+                                        } else {
+                                            let out_s = bytes_lossy(res.output)
+                                            let log_s = bytes_lossy(res.logs)
+                                            let resp_json = "{\"ok\":${ok},\"app\":\"${json_esc(apps[idx].name)}\",\"status\":\"${json_esc(lbl)}\",\"output\":\"${json_esc(out_s)}\",\"logs\":\"${json_esc(log_s)}\",\"hypercalls\":${res.hypercalls},\"restore_us\":${restore_us},\"run_us\":${run_us}}\n"
+                                            send_http(conn, "200 OK", "application/json", std.bytes.of_str(resp_json))
                                         }
                                     }
-                                    false
-                                }
-                            }
-                            swapped_res
-                        } else {
-                            try { hot.sb.restore(hot.snap)?; true } catch { petard.SandboxError { .. } => false }
-                        }
-                        let t1 = std.sys.Clock.now()
-
-                        if !vm_ready {
-                            send_http(conn, "500 Internal Server Error", "application/json", std.bytes.of_str("{\"ok\":false,\"status\":\"restore_failed\"}\n"))
-                        } else {
-                            // Apply per-app policy and isolated KV namespace before execution!
-                            hot.sb.pol = clone_policy(apps[idx].pol)
-                            bridge.kv_namespace = apps[idx].kv_namespace.clone()
-
-                            let guest_input: Vec<u8> = match apps[idx].kind {
-                                .Native => {
-                                    let v = Vec.with_capacity<u8>(body.len())
-                                    for bi in 0u64..body.len() { v.push(body[bi]) }
-                                    v
-                                }
-                                .Lua => build_lua_envelope(apps[idx].payload, method, path, body)
-                                .Wasm => build_lua_envelope(apps[idx].payload, method, path, body)
-                            }
-
-                            let run_res: Option<petard.RunResult> = try {
-                                .Some(hot.sb.run_with_bridge(guest_input, mut bridge)?)
-                            } catch {
-                                petard.SandboxError { .. } => .None
-                            }
-
-                            match run_res {
-                                .Some(res) => {
-                                    let restore_us = (t1 - t0) / 1000u64
-                                    let run_us = res.elapsed_ns / 1000u64
-                                    let total_us = restore_us + run_us
-                                    let ok = res.status.is_ok()
-                                    let lbl = res.status.label()
-
-                                    apps[idx].runs = apps[idx].runs + 1u64
-                                    if ok { apps[idx].ok_runs = apps[idx].ok_runs + 1u64 }
-                                    else { apps[idx].fault_runs = apps[idx].fault_runs + 1u64 }
-
-                                    metrics.total_runs = metrics.total_runs + 1u64
-                                    metrics.total_hypercalls = metrics.total_hypercalls + res.hypercalls
-                                    metrics.sum_total_us = metrics.sum_total_us + total_us
-                                    metrics.last_total_us = total_us
-                                    if total_us > metrics.max_total_us { metrics.max_total_us = total_us }
-                                    if ok {
-                                        metrics.ok_runs = metrics.ok_runs + 1u64
-                                    } else {
-                                        match res.status {
-                                            .Timeout => { metrics.timeout_runs = metrics.timeout_runs + 1u64 }
-                                            .UnauthorizedHostCall { .. } => { metrics.denied_runs = metrics.denied_runs + 1u64 }
-                                            _ => { metrics.fault_runs = metrics.fault_runs + 1u64 }
-                                        }
+                                    .None => {
+                                        send_http(conn, "500 Internal Server Error", "application/json", std.bytes.of_str("{\"ok\":false,\"status\":\"runtime_error\"}\n"))
                                     }
-
-                                    if metrics.recent.len() >= 12u64 {
-                                        let next_rec = Vec.with_capacity<RecentRun>(12u64)
-                                        for k in 1u64..metrics.recent.len() {
-                                            let prev = metrics.recent[k]
-                                            next_rec.push(RecentRun {
-                                                id: prev.id, app: prev.app.clone(), ok: prev.ok, status: prev.status.clone(),
-                                                restore_us: prev.restore_us, run_us: prev.run_us,
-                                                hypercalls: prev.hypercalls, output_bytes: prev.output_bytes
-                                            })
-                                        }
-                                        metrics.recent = next_rec
-                                    }
-                                    metrics.recent.push(RecentRun {
-                                        id: metrics.total_runs
-                                        app: apps[idx].name.clone()
-                                        ok: ok
-                                        status: lbl.clone()
-                                        restore_us: restore_us
-                                        run_us: run_us
-                                        hypercalls: res.hypercalls
-                                        output_bytes: res.output.len()
-                                    })
-
-                                    if response_mode == 2u32 {
-                                        let hdrs = "X-Petard-App: ${apps[idx].name}\r\nX-Petard-Restore-Us: ${restore_us}\r\nX-Petard-Run-Us: ${run_us}\r\nX-Petard-Status: ${lbl}\r\n"
-                                        let st = if ok { "200 OK" } else { "500 Internal Server Error" }
-                                        send_http_extra(conn, st, "text/plain; charset=utf-8", hdrs, res.output)
-                                    } else if response_mode == 1u32 {
-                                        let st = if ok { "200 OK" } else { "422 Unprocessable Entity" }
-                                        send_http(conn, st, "application/octet-stream", res.output)
-                                    } else {
-                                        let out_s = bytes_lossy(res.output)
-                                        let log_s = bytes_lossy(res.logs)
-                                        let resp_json = "{\"ok\":${ok},\"app\":\"${json_esc(apps[idx].name)}\",\"status\":\"${json_esc(lbl)}\",\"output\":\"${json_esc(out_s)}\",\"logs\":\"${json_esc(log_s)}\",\"hypercalls\":${res.hypercalls},\"restore_us\":${restore_us},\"run_us\":${run_us}}\n"
-                                        send_http(conn, "200 OK", "application/json", std.bytes.of_str(resp_json))
-                                    }
-                                }
-                                .None => {
-                                    send_http(conn, "500 Internal Server Error", "application/json", std.bytes.of_str("{\"ok\":false,\"status\":\"runtime_error\"}\n"))
                                 }
                             }
                         }
@@ -764,6 +845,6 @@ pub fn serve(move config: Config) -> i32 needs {
     }
 
     let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
-    HotVm.close(move hot)
+    consume_hot_vec(move hot)
     0i32
 }

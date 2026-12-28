@@ -20,16 +20,18 @@
 - [x] **First-class Blood-to-Wasm workers (`wasm32-unknown-unknown`):** full Wasm 1.0 MVP + bulk-memory interpreter in `wasm_guest.c` with `PTWKR01` HTTP envelope (`petard_req_method`/`path`/`body`, `petard_kv_get`/`set`, `petard_http_get`, `petard_write_out`), verified live in a 3-tier **`bloodbal → petard (blood_worker.wasm) → bloodkey`** chain!
 - [x] **Deterministic Intel VT-x + AMD-V x86_64 `#PF` IDT + GDT trap handler** for exact `CR2`, `RIP`, and `I/D` (`insn_abort` vs `data_abort`) across all Linux KVM hosts
 
-## v0.3.0 — WASI Preview 1, Linux ARM64 KVM, Hot-Reload Dev Loop & Richer Lua
+## v0.3.0 — Rich HTTP Workers, Static Assets & Native `blood-web` Worker Runtime ✅ (Current)
+- [x] **Structured HTTP status/headers/query/redirects (`PTWKR02` / `PTHTTP01`)** across both `wasm_guest` and `lua_guest` with CRLF & hop-by-hop header sanitization
+- [x] **Native `anomalyco/blood-web` Cloudflare Worker support** (`bw_http_handle` & multi-step `bw_http_start`/`bw_http_resume`/`bw_http_flush`/`bw_http_close`, `REPLY`, `REPLY_B64`, `REDIRECT`, `ASSET`, `FETCH`) running zero-import `wasm32` workers inside hardware HVF/KVM microVMs
+- [x] **Jailed static site & asset bundle serving (`kind = "static"` & `assets_dir`)** with traversal rejection, MIME typing (`application/wasm`, `text/html`), immutable `/assets/*` caching, and `404.html` fallback
+- [x] **Verified end-to-end 4-layer Pure-Blood Edge Stack ([`mcroydon/bloodmist`](https://github.com/mcroydon/bloodmist)):** `bloodbal` → Unix domain socket → `petard --workers 4` → `blood-web` SSR/WASM site + Blood-Wasm/Lua/native microservices → `bloodkey`
+
+## v0.4.0 — Direct Blood-to-Blood Embedding, Linux ARM64 KVM, Hot-Reload Dev Loop & WASI
+- [ ] **Direct Blood-to-Blood embedding (`pkg/petard` + `bloodbal` + `bloodkey`):** clean in-process worker-pool & direct KV service trait so `bloodmist` can dispatch straight from `bloodbal` into `petard` and `bloodkey` with zero Unix/TCP socket hops (plus lock-free `mmap` shared-memory ring IPC for multi-process HVF workers on macOS)
 - [ ] **Linux ARM64 `/dev/kvm` backend** (AWS Graviton / Ampere) and dirty-page incremental snapshot restore
 - [ ] **`petard dev` hot-reload loop** & dynamic HTTP worker deploy API (`POST /v1/apps`)
-- [ ] **WASI Preview 1 + HTTP headers/status control** across both `wasm_guest` and `lua_guest`
-- [ ] **Read-only static asset bundles (`HC_FS_READ`):** mount jailed read-only directories/bundles into workers without block devices or a guest OS
-- [ ] **Expanded Lua stdlib** (`table`, `string`, `math`, JSON) and audited HTTPS egress proxy helper with host-side secret injection
-
-## v0.4.0 — Unified Blood Edge Stack (`bloodbal` + `petard` + `bloodkey`)
-- [ ] **Turnkey Blood Workers topology:** declarative single-file manifest connecting **`bloodbal`** (ingress, routing, rate limits) → **`petard`** (sub-ms hardware-isolated Blood/Wasm/Lua workers) → **`bloodkey`** (KV, cache, Pub/Sub & Stream event triggers)
-- [ ] **Cron & Stream-triggered workers** alongside HTTP triggers, plus on-disk warm snapshot caching
+- [ ] **WASI Preview 1** support and expanded Lua stdlib (`table`, `string`, `math`, JSON)
+- [ ] **Cron & `bloodkey` Stream-triggered workers** alongside HTTP triggers, plus on-disk warm snapshot caching
 - [ ] **Independent threat-model & hypervisor boundary audit**
 
 ## Explicit Non-Goals

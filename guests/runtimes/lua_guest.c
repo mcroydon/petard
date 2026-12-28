@@ -256,13 +256,109 @@ static int g_depth = 0;
 static int g_returning = 0;
 static Val g_ret_val;
 
-/* Optional Workers HTTP request context populated when invoked via PTWKR01 envelope */
+/* Optional Workers HTTP request context populated when invoked via PTWKR01/PTWKR02 envelope */
 static const char *g_req_method = "GET";
 static uint32_t g_req_method_len = 3;
+static const char *g_req_host = "localhost";
+static uint32_t g_req_host_len = 9;
 static const char *g_req_path = "/";
 static uint32_t g_req_path_len = 1;
+static const char *g_req_query = "";
+static uint32_t g_req_query_len = 0;
+static const char *g_req_headers = "";
+static uint32_t g_req_headers_len = 0;
 static const char *g_req_body = "";
 static uint32_t g_req_body_len = 0;
+
+/* Structured HTTP response buffer (emits PTHTTP01 framing only when status/headers are set) */
+static int g_resp_framed = 0;
+static uint32_t g_resp_status = 200;
+static char *g_resp_hdrs = 0;
+static uint32_t g_resp_hdrs_len = 0;
+static uint32_t g_resp_hdrs_cap = 0;
+static char *g_out_buf = 0;
+static uint32_t g_out_len = 0;
+static uint32_t g_out_cap = 0;
+
+static void out_append(const char *s, uint32_t n) {
+    if (n == 0) return;
+    if (!g_out_buf) {
+        g_out_cap = 65536;
+        g_out_buf = (char *)halloc(g_out_cap);
+    }
+    if (g_out_len + n > g_out_cap) {
+        n = (g_out_cap > g_out_len) ? (g_out_cap - g_out_len) : 0;
+    }
+    for (uint32_t i = 0; i < n; i++) g_out_buf[g_out_len + i] = s[i];
+    g_out_len += n;
+}
+
+static void resp_add_header(const char *name, uint32_t nlen, const char *val, uint32_t vlen) {
+    g_resp_framed = 1;
+    if (!g_resp_hdrs) {
+        g_resp_hdrs_cap = 8192;
+        g_resp_hdrs = (char *)halloc(g_resp_hdrs_cap);
+    }
+    uint32_t need = 2 + nlen + 2 + vlen + 1;
+    if (g_resp_hdrs_len + need > g_resp_hdrs_cap) return;
+    g_resp_hdrs[g_resp_hdrs_len++] = 'H';
+    g_resp_hdrs[g_resp_hdrs_len++] = ':';
+    for (uint32_t i = 0; i < nlen; i++) g_resp_hdrs[g_resp_hdrs_len++] = name[i];
+    g_resp_hdrs[g_resp_hdrs_len++] = ':';
+    g_resp_hdrs[g_resp_hdrs_len++] = ' ';
+    for (uint32_t i = 0; i < vlen; i++) g_resp_hdrs[g_resp_hdrs_len++] = val[i];
+    g_resp_hdrs[g_resp_hdrs_len++] = '\n';
+}
+
+static void flush_output(void) {
+    if (g_resp_framed) {
+        char head[32];
+        uint32_t p = 0;
+        const char *m = "PTHTTP01\n";
+        for (uint32_t i = 0; i < 9; i++) head[p++] = m[i];
+        char digits[12];
+        int nd = 0;
+        uint32_t st = g_resp_status;
+        if (st == 0) digits[nd++] = '0';
+        while (st > 0 && nd < 12) { digits[nd++] = (char)('0' + (st % 10)); st /= 10; }
+        while (nd > 0) head[p++] = digits[--nd];
+        head[p++] = '\n';
+        petard_write_out(head, p);
+        if (g_resp_hdrs_len > 0) petard_write_out(g_resp_hdrs, g_resp_hdrs_len);
+        petard_write_out("\n", 1);
+    }
+    if (g_out_len > 0) petard_write_out(g_out_buf, g_out_len);
+}
+
+static int find_req_header(const char *name, uint32_t nlen, const char **out_v, uint32_t *out_l) {
+    uint32_t p = 0;
+    while (p < g_req_headers_len) {
+        uint32_t lstart = p;
+        while (p < g_req_headers_len && g_req_headers[p] != '\n') p++;
+        uint32_t lend = p;
+        if (p < g_req_headers_len && g_req_headers[p] == '\n') p++;
+        uint32_t colon = lstart;
+        while (colon < lend && g_req_headers[colon] != ':') colon++;
+        if (colon < lend && (colon - lstart) == nlen) {
+            int eq = 1;
+            for (uint32_t i = 0; i < nlen; i++) {
+                char a = g_req_headers[lstart + i];
+                char b = name[i];
+                if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+                if (a != b) { eq = 0; break; }
+            }
+            if (eq) {
+                uint32_t vs = colon + 1;
+                while (vs < lend && (g_req_headers[vs] == ' ' || g_req_headers[vs] == '\t')) vs++;
+                *out_v = g_req_headers + vs;
+                *out_l = lend - vs;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
 
 static void set_var(const char *name, uint32_t nlen, Val val, int is_local) {
     if (!is_local) {
@@ -318,11 +414,29 @@ static void skip_block(void) {
 static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs) {
     if (s_eq(name, nlen, "print")) {
         for (uint32_t i = 0; i < nargs; i++) {
-            if (i > 0) petard_write_out("\t", 1);
+            if (i > 0) out_append("\t", 1);
             Val sv = to_str_val(args[i]);
-            petard_write_out(sv.str, sv.slen);
+            out_append(sv.str, sv.slen);
         }
-        petard_write_out("\n", 1);
+        out_append("\n", 1);
+        return v_nil();
+    }
+    if (s_eq(name, nlen, "write")) {
+        for (uint32_t i = 0; i < nargs; i++) {
+            Val sv = to_str_val(args[i]);
+            out_append(sv.str, sv.slen);
+        }
+        return v_nil();
+    }
+    if (s_eq(name, nlen, "resp_status") && nargs >= 1) {
+        g_resp_framed = 1;
+        g_resp_status = (uint32_t)args[0].num;
+        return v_nil();
+    }
+    if (s_eq(name, nlen, "resp_header") && nargs >= 2) {
+        Val hn = to_str_val(args[0]);
+        Val hv = to_str_val(args[1]);
+        resp_add_header(hn.str, hn.slen, hv.str, hv.slen);
         return v_nil();
     }
     if (s_eq(name, nlen, "tostring")) {
@@ -349,8 +463,26 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
     if (s_eq(name, nlen, "req_method")) {
         return v_str(g_req_method, g_req_method_len);
     }
+    if (s_eq(name, nlen, "req_host")) {
+        return v_str(g_req_host, g_req_host_len);
+    }
     if (s_eq(name, nlen, "req_path")) {
-        return v_str(g_req_path, g_req_path_len);
+        if (g_req_query_len == 0) return v_str(g_req_path, g_req_path_len);
+        char *full = (char *)halloc(g_req_path_len + 1 + g_req_query_len + 1);
+        for (uint32_t i = 0; i < g_req_path_len; i++) full[i] = g_req_path[i];
+        full[g_req_path_len] = '?';
+        for (uint32_t i = 0; i < g_req_query_len; i++) full[g_req_path_len + 1 + i] = g_req_query[i];
+        return v_str(full, g_req_path_len + 1 + g_req_query_len);
+    }
+    if (s_eq(name, nlen, "req_query")) {
+        return v_str(g_req_query, g_req_query_len);
+    }
+    if (s_eq(name, nlen, "req_header") && nargs >= 1) {
+        Val hn = to_str_val(args[0]);
+        const char *vp = 0;
+        uint32_t vl = 0;
+        if (find_req_header(hn.str, hn.slen, &vp, &vl)) return v_str(vp, vl);
+        return v_nil();
     }
     if (s_eq(name, nlen, "req_body")) {
         return v_str(g_req_body, g_req_body_len);
@@ -693,8 +825,31 @@ void petard_entry(const petard_boot_info_t *boot) {
     const char *src = raw;
     uint32_t src_len = (uint32_t)got;
 
-    /* Check for Workers HTTP envelope: "PTWKR01\n<script_len>\n<method>\n<path>\n<body_len>\n<script><body...>" */
-    if (got >= 8 && s_eq(raw, 8, "PTWKR01\n")) {
+    /* Check for Workers HTTP envelope (PTWKR02 or legacy PTWKR01) */
+    if (got >= 8 && s_eq(raw, 8, "PTWKR02\n")) {
+        uint32_t p = 8;
+        uint32_t slen = parse_u32_line(raw, (uint32_t)got, &p);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_method, &g_req_method_len);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_host, &g_req_host_len);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_path, &g_req_path_len);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_query, &g_req_query_len);
+        uint32_t hlen = parse_u32_line(raw, (uint32_t)got, &p);
+        uint32_t blen = parse_u32_line(raw, (uint32_t)got, &p);
+        if (p + slen <= (uint32_t)got) {
+            src = raw + p;
+            src_len = slen;
+            uint32_t hpos = p + slen;
+            if (hpos + hlen <= (uint32_t)got) {
+                g_req_headers = raw + hpos;
+                g_req_headers_len = hlen;
+            }
+            uint32_t bpos = hpos + hlen;
+            if (bpos + blen <= (uint32_t)got) {
+                g_req_body = raw + bpos;
+                g_req_body_len = blen;
+            }
+        }
+    } else if (got >= 8 && s_eq(raw, 8, "PTWKR01\n")) {
         uint32_t p = 8;
         uint32_t slen = parse_u32_line(raw, (uint32_t)got, &p);
         parse_str_line(raw, (uint32_t)got, &p, &g_req_method, &g_req_method_len);
@@ -714,5 +869,6 @@ void petard_entry(const petard_boot_info_t *boot) {
     lex_all(src, src_len);
     g_pos = 0;
     exec_block(TK_EOF, TK_EOF, TK_EOF);
+    flush_output();
     petard_exit(0);
 }

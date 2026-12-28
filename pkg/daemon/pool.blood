@@ -89,7 +89,7 @@ priv fn proxy_one_http(client: std.os.Fd, worker_sock: str) needs { std.sys.Unix
 
     // Stream raw HTTP response from worker straight back to client
     let resp = std.bytes.Bytes.with_capacity(4096u64)
-    while resp.len() < 2u64 * 1024u64 * 1024u64 {
+    while resp.len() < 16u64 * 1024u64 * 1024u64 {
         let n = try {
             std.sys.Net.recv_upto(wfd, mut resp, 32768u64)?
         } catch {

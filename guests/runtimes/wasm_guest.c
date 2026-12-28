@@ -103,10 +103,106 @@ static void parse_str_line(const uint8_t *s, uint32_t len, uint32_t *pos, const 
 /* Optional Workers HTTP request envelope state */
 static const uint8_t *g_req_method = (const uint8_t *)"GET";
 static uint32_t g_req_method_len = 3;
+static const uint8_t *g_req_host = (const uint8_t *)"localhost";
+static uint32_t g_req_host_len = 9;
 static const uint8_t *g_req_path = (const uint8_t *)"/";
 static uint32_t g_req_path_len = 1;
+static const uint8_t *g_req_query = (const uint8_t *)"";
+static uint32_t g_req_query_len = 0;
+static const uint8_t *g_req_headers = (const uint8_t *)"";
+static uint32_t g_req_headers_len = 0;
 static const uint8_t *g_req_body = (const uint8_t *)"";
 static uint32_t g_req_body_len = 0;
+
+/* Structured HTTP response buffer (emits PTHTTP01 when status/headers are set) */
+static int g_resp_framed = 0;
+static uint32_t g_resp_status = 200;
+static uint8_t *g_resp_hdrs = 0;
+static uint32_t g_resp_hdrs_len = 0;
+static uint32_t g_resp_hdrs_cap = 0;
+static uint8_t *g_out_buf = 0;
+static uint32_t g_out_len = 0;
+static uint32_t g_out_cap = 0;
+
+static void out_append(const uint8_t *s, uint32_t n) {
+    if (n == 0) return;
+    if (!g_out_buf) {
+        g_out_cap = 131072;
+        g_out_buf = (uint8_t *)halloc(g_out_cap);
+    }
+    if (g_out_len + n > g_out_cap) {
+        n = (g_out_cap > g_out_len) ? (g_out_cap - g_out_len) : 0;
+    }
+    for (uint32_t i = 0; i < n; i++) g_out_buf[g_out_len + i] = s[i];
+    g_out_len += n;
+}
+
+static void resp_add_header(const uint8_t *name, uint32_t nlen, const uint8_t *val, uint32_t vlen) {
+    g_resp_framed = 1;
+    if (!g_resp_hdrs) {
+        g_resp_hdrs_cap = 8192;
+        g_resp_hdrs = (uint8_t *)halloc(g_resp_hdrs_cap);
+    }
+    uint32_t need = 2 + nlen + 2 + vlen + 1;
+    if (g_resp_hdrs_len + need > g_resp_hdrs_cap) return;
+    g_resp_hdrs[g_resp_hdrs_len++] = 'H';
+    g_resp_hdrs[g_resp_hdrs_len++] = ':';
+    for (uint32_t i = 0; i < nlen; i++) g_resp_hdrs[g_resp_hdrs_len++] = name[i];
+    g_resp_hdrs[g_resp_hdrs_len++] = ':';
+    g_resp_hdrs[g_resp_hdrs_len++] = ' ';
+    for (uint32_t i = 0; i < vlen; i++) g_resp_hdrs[g_resp_hdrs_len++] = val[i];
+    g_resp_hdrs[g_resp_hdrs_len++] = '\n';
+}
+
+static void flush_output(void) {
+    if (g_resp_framed) {
+        char head[32];
+        uint32_t p = 0;
+        const char *m = "PTHTTP01\n";
+        for (uint32_t i = 0; i < 9; i++) head[p++] = m[i];
+        char digits[12];
+        int nd = 0;
+        uint32_t st = g_resp_status;
+        if (st == 0) digits[nd++] = '0';
+        while (st > 0 && nd < 12) { digits[nd++] = (char)('0' + (st % 10)); st /= 10; }
+        while (nd > 0) head[p++] = digits[--nd];
+        head[p++] = '\n';
+        petard_write_out(head, p);
+        if (g_resp_hdrs_len > 0) petard_write_out(g_resp_hdrs, g_resp_hdrs_len);
+        petard_write_out("\n", 1);
+    }
+    if (g_out_len > 0) petard_write_out(g_out_buf, g_out_len);
+}
+
+static int find_req_header(const uint8_t *name, uint32_t nlen, const uint8_t **out_v, uint32_t *out_l) {
+    uint32_t p = 0;
+    while (p < g_req_headers_len) {
+        uint32_t lstart = p;
+        while (p < g_req_headers_len && g_req_headers[p] != '\n') p++;
+        uint32_t lend = p;
+        if (p < g_req_headers_len && g_req_headers[p] == '\n') p++;
+        uint32_t colon = lstart;
+        while (colon < lend && g_req_headers[colon] != ':') colon++;
+        if (colon < lend && (colon - lstart) == nlen) {
+            int eq = 1;
+            for (uint32_t i = 0; i < nlen; i++) {
+                uint8_t a = g_req_headers[lstart + i];
+                uint8_t b = name[i];
+                if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32);
+                if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32);
+                if (a != b) { eq = 0; break; }
+            }
+            if (eq) {
+                uint32_t vs = colon + 1;
+                while (vs < lend && (g_req_headers[vs] == ' ' || g_req_headers[vs] == '\t')) vs++;
+                *out_v = g_req_headers + vs;
+                *out_l = lend - vs;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
 
 typedef struct { uint32_t nparams, nresults; } WType;
 typedef struct {
@@ -123,36 +219,41 @@ enum {
     IMP_WRITE_MEM,
     IMP_PETARD_WRITE_OUT,
     IMP_PETARD_REQ_METHOD,
+    IMP_PETARD_REQ_HOST,
     IMP_PETARD_REQ_PATH,
+    IMP_PETARD_REQ_QUERY,
+    IMP_PETARD_REQ_HEADER,
     IMP_PETARD_REQ_BODY,
+    IMP_PETARD_SET_STATUS,
+    IMP_PETARD_SET_HEADER,
     IMP_PETARD_KV_GET,
     IMP_PETARD_KV_SET,
     IMP_PETARD_HTTP_GET,
     IMP_PETARD_CLOCK_NS
 };
 
-static WType g_types[128];
+static WType g_types[256];
 static uint32_t g_ntypes = 0;
 static int g_imports[64];
 static uint32_t g_imp_types[64];
 static uint32_t g_nimports = 0;
-static WFunc g_funcs[256];
+static WFunc g_funcs[1024];
 static uint32_t g_nfuncs = 0;
-static uint32_t g_table[256];
+static uint32_t g_table[1024];
 static uint32_t g_table_len = 0;
 
 static uint8_t *g_mem = 0;
 static uint32_t g_mem_pages = 1;
 static uint32_t g_mem_max_pages = 1;
 static uint32_t g_mem_size = 65536;
-static int64_t g_globals[64];
+static int64_t g_globals[128];
 static uint32_t g_nglobals = 0;
 
-static int64_t g_stack[2048];
+static int64_t g_stack[4096];
 static int g_sp = 0;
 
 static void push(int64_t v) {
-    if (g_sp >= 2048) petard_abort(3, "wasm: stack overflow", 20);
+    if (g_sp >= 4096) petard_abort(3, "wasm: stack overflow", 20);
     g_stack[g_sp++] = v;
 }
 static int64_t pop(void) {
@@ -290,23 +391,66 @@ static void exec_func(uint32_t fidx) {
             print_i64(pop());
         } else if (kind == IMP_WRITE_MEM) {
             uint32_t l = (uint32_t)pop(), p = (uint32_t)pop();
-            if (p <= g_mem_size && l <= g_mem_size - p) petard_write_out(g_mem + p, l);
+            if (p <= g_mem_size && l <= g_mem_size - p) out_append(g_mem + p, l);
         } else if (kind == IMP_PETARD_WRITE_OUT) {
             uint32_t l = (uint32_t)pop(), p = (uint32_t)pop();
             uint32_t written = 0;
             if (p <= g_mem_size && l <= g_mem_size - p) {
-                written = (uint32_t)petard_write_out(g_mem + p, l);
+                out_append(g_mem + p, l);
+                written = l;
             }
             if (wt->nresults > 0) push((int64_t)written);
         } else if (kind == IMP_PETARD_REQ_METHOD) {
             uint32_t cap = (uint32_t)pop(), ptr = (uint32_t)pop();
             push((int64_t)copy_to_wasm_mem(ptr, cap, g_req_method, g_req_method_len));
+        } else if (kind == IMP_PETARD_REQ_HOST) {
+            uint32_t cap = (uint32_t)pop(), ptr = (uint32_t)pop();
+            push((int64_t)copy_to_wasm_mem(ptr, cap, g_req_host, g_req_host_len));
         } else if (kind == IMP_PETARD_REQ_PATH) {
             uint32_t cap = (uint32_t)pop(), ptr = (uint32_t)pop();
-            push((int64_t)copy_to_wasm_mem(ptr, cap, g_req_path, g_req_path_len));
+            if (g_req_query_len == 0) {
+                push((int64_t)copy_to_wasm_mem(ptr, cap, g_req_path, g_req_path_len));
+            } else {
+                uint32_t flen = g_req_path_len + 1 + g_req_query_len;
+                uint8_t *full = (uint8_t *)halloc(flen);
+                for (uint32_t i = 0; i < g_req_path_len; i++) full[i] = g_req_path[i];
+                full[g_req_path_len] = '?';
+                for (uint32_t i = 0; i < g_req_query_len; i++) full[g_req_path_len + 1 + i] = g_req_query[i];
+                push((int64_t)copy_to_wasm_mem(ptr, cap, full, flen));
+            }
+        } else if (kind == IMP_PETARD_REQ_QUERY) {
+            uint32_t cap = (uint32_t)pop(), ptr = (uint32_t)pop();
+            push((int64_t)copy_to_wasm_mem(ptr, cap, g_req_query, g_req_query_len));
+        } else if (kind == IMP_PETARD_REQ_HEADER) {
+            uint32_t vcap = (uint32_t)pop(), vptr = (uint32_t)pop();
+            uint32_t nlen = (uint32_t)pop(), nptr = (uint32_t)pop();
+            if (nptr > g_mem_size || nlen > g_mem_size - nptr) {
+                push(-1);
+            } else {
+                const uint8_t *vp = 0;
+                uint32_t vl = 0;
+                if (find_req_header(g_mem + nptr, nlen, &vp, &vl)) {
+                    push((int64_t)copy_to_wasm_mem(vptr, vcap, vp, vl));
+                } else {
+                    push(-1);
+                }
+            }
         } else if (kind == IMP_PETARD_REQ_BODY) {
             uint32_t cap = (uint32_t)pop(), ptr = (uint32_t)pop();
             push((int64_t)copy_to_wasm_mem(ptr, cap, g_req_body, g_req_body_len));
+        } else if (kind == IMP_PETARD_SET_STATUS) {
+            g_resp_status = (uint32_t)pop();
+            g_resp_framed = 1;
+            if (wt->nresults > 0) push(0);
+        } else if (kind == IMP_PETARD_SET_HEADER) {
+            uint32_t vlen = (uint32_t)pop(), vptr = (uint32_t)pop();
+            uint32_t nlen = (uint32_t)pop(), nptr = (uint32_t)pop();
+            if (nptr <= g_mem_size && nlen <= g_mem_size - nptr && vptr <= g_mem_size && vlen <= g_mem_size - vptr) {
+                resp_add_header(g_mem + nptr, nlen, g_mem + vptr, vlen);
+                if (wt->nresults > 0) push(0);
+            } else {
+                if (wt->nresults > 0) push(-1);
+            }
         } else if (kind == IMP_PETARD_KV_GET) {
             uint32_t vcap = (uint32_t)pop(), vptr = (uint32_t)pop();
             uint32_t klen = (uint32_t)pop(), kptr = (uint32_t)pop();
@@ -361,9 +505,9 @@ static void exec_func(uint32_t fidx) {
     WFunc *f = &g_funcs[local_idx];
     WType *wt = &g_types[f->type_idx];
 
-    int64_t locals[128];
+    int64_t locals[256];
     uint32_t total_locs = wt->nparams + f->nlocals;
-    if (total_locs > 128) total_locs = 128;
+    if (total_locs > 256) total_locs = 256;
     for (uint32_t i = 0; i < total_locs; i++) locals[i] = 0;
     for (int i = (int)wt->nparams - 1; i >= 0; i--) locals[i] = pop();
 
@@ -485,6 +629,8 @@ static void exec_func(uint32_t fidx) {
             /* Loads */
             case 0x28: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(int32_t)load_u32((uint32_t)pop() + off)); break; }
             case 0x29: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)load_u64((uint32_t)pop() + off)); break; }
+            case 0x2a: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(uint64_t)load_u32((uint32_t)pop() + off)); break; }
+            case 0x2b: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)load_u64((uint32_t)pop() + off)); break; }
             case 0x2c: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); push((int64_t)(int8_t)g_mem[a]); break; }
             case 0x2d: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); push((int64_t)g_mem[a]); break; }
             case 0x2e: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(int16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
@@ -496,8 +642,10 @@ static void exec_func(uint32_t fidx) {
             case 0x34: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(int32_t)load_u32((uint32_t)pop() + off)); break; }
             case 0x35: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(uint64_t)load_u32((uint32_t)pop() + off)); break; }
             /* Stores */
-            case 0x36: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t v = (uint32_t)pop(); store_u32((uint32_t)pop() + off, v); break; }
-            case 0x37: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint64_t v = (uint64_t)pop(); store_u64((uint32_t)pop() + off, v); break; }
+            case 0x36:
+            case 0x38: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t v = (uint32_t)pop(); store_u32((uint32_t)pop() + off, v); break; }
+            case 0x37:
+            case 0x39: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint64_t v = (uint64_t)pop(); store_u64((uint32_t)pop() + off, v); break; }
             case 0x3a:
             case 0x3c: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint8_t v = (uint8_t)pop(); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); g_mem[a] = v; break; }
             case 0x3b:
@@ -521,6 +669,8 @@ static void exec_func(uint32_t fidx) {
             }
             case 0x41: push((int64_t)(int32_t)read_i64_leb(c, len, &pc)); break;
             case 0x42: push(read_i64_leb(c, len, &pc)); break;
+            case 0x43: { uint32_t v = (uint32_t)c[pc] | ((uint32_t)c[pc+1]<<8) | ((uint32_t)c[pc+2]<<16) | ((uint32_t)c[pc+3]<<24); pc += 4; push((int64_t)(uint64_t)v); break; }
+            case 0x44: { uint64_t lo = (uint32_t)c[pc] | ((uint32_t)c[pc+1]<<8) | ((uint32_t)c[pc+2]<<16) | ((uint32_t)c[pc+3]<<24); uint64_t hi = (uint32_t)c[pc+4] | ((uint32_t)c[pc+5]<<8) | ((uint32_t)c[pc+6]<<16) | ((uint32_t)c[pc+7]<<24); pc += 8; push((int64_t)(lo | (hi << 32))); break; }
             /* i32 comparisons */
             case 0x45: push((int32_t)pop() == 0 ? 1 : 0); break;
             case 0x46: { int32_t b = (int32_t)pop(), a = (int32_t)pop(); push(a == b); break; }
@@ -616,21 +766,288 @@ static void exec_func(uint32_t fidx) {
     }
 }
 
+static int b64_val(uint8_t c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static void emit_b64_decoded(const uint8_t *s, uint32_t len) {
+    uint32_t acc = 0;
+    int bits = 0;
+    uint8_t chunk[256];
+    uint32_t cl = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        if (s[i] == '=') break;
+        int v = b64_val(s[i]);
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            chunk[cl++] = (uint8_t)((acc >> bits) & 0xffu);
+            if (cl == 256) { petard_write_out(chunk, cl); cl = 0; }
+        }
+    }
+    if (cl > 0) petard_write_out(chunk, cl);
+}
+
+static void emit_blood_web_action(const uint8_t *act, uint32_t need) {
+    uint32_t nl = 0;
+    while (nl < need && act[nl] != '\n') nl++;
+    uint32_t rest_pos = (nl < need) ? (nl + 1) : need;
+
+    if (nl >= 6 && name_eq(act, 6, "REPLY ")) {
+        petard_write_out("PTHTTP01\n", 9);
+        petard_write_out(act + 6, nl - 6);
+        petard_write_out("\n", 1);
+        if (rest_pos < need) petard_write_out(act + rest_pos, need - rest_pos);
+    } else if (nl >= 10 && name_eq(act, 10, "REPLY_B64 ")) {
+        uint32_t hp = rest_pos;
+        uint32_t body_pos = need;
+        while (hp < need) {
+            uint32_t ls = hp;
+            while (hp < need && act[hp] != '\n') hp++;
+            uint32_t le = hp;
+            if (hp < need) hp++;
+            if (le == ls) { body_pos = hp; break; }
+        }
+        petard_write_out("PTHTTP01\n", 9);
+        petard_write_out(act + 10, nl - 10);
+        petard_write_out("\n", 1);
+        if (body_pos > rest_pos) petard_write_out(act + rest_pos, body_pos - rest_pos);
+        else petard_write_out("\n", 1);
+        if (body_pos < need) emit_b64_decoded(act + body_pos, need - body_pos);
+    } else if (nl >= 9 && name_eq(act, 9, "REDIRECT ")) {
+        uint32_t sp = 9;
+        while (sp < nl && act[sp] != ' ') sp++;
+        petard_write_out("PTHTTP01\n", 9);
+        petard_write_out(act + 9, sp - 9);
+        petard_write_out("\nH:Location: ", 13);
+        if (sp + 1 < nl) petard_write_out(act + sp + 1, nl - (sp + 1));
+        petard_write_out("\n\n", 2);
+    } else if (nl >= 6 && name_eq(act, 6, "ASSET ")) {
+        petard_write_out("PTHTTP01\n", 9);
+        petard_write_out(act, need);
+    } else {
+        petard_write_out(act, need);
+    }
+}
+
+static uint8_t *build_blood_web_req(uint32_t *out_len) {
+    uint32_t est = 64 + g_req_method_len + g_req_host_len * 3 + g_req_path_len * 2 + g_req_query_len * 2 + g_req_headers_len + g_req_body_len;
+    uint8_t *wreq = (uint8_t *)halloc(est + 64);
+    uint32_t p = 0;
+    for (uint32_t i = 0; i < g_req_method_len; i++) wreq[p++] = g_req_method[i];
+    wreq[p++] = '\n';
+    const char *scheme = "http://";
+    for (uint32_t i = 0; i < 7; i++) wreq[p++] = (uint8_t)scheme[i];
+    for (uint32_t i = 0; i < g_req_host_len; i++) wreq[p++] = g_req_host[i];
+    for (uint32_t i = 0; i < g_req_path_len; i++) wreq[p++] = g_req_path[i];
+    if (g_req_query_len > 0) {
+        wreq[p++] = '?';
+        for (uint32_t i = 0; i < g_req_query_len; i++) wreq[p++] = g_req_query[i];
+    }
+    wreq[p++] = '\n';
+    for (uint32_t i = 0; i < g_req_host_len; i++) wreq[p++] = g_req_host[i];
+    wreq[p++] = '\n';
+    for (uint32_t i = 0; i < g_req_path_len; i++) wreq[p++] = g_req_path[i];
+    wreq[p++] = '\n';
+    for (uint32_t i = 0; i < g_req_query_len; i++) wreq[p++] = g_req_query[i];
+    wreq[p++] = '\n';
+    for (uint32_t i = 0; i < g_req_host_len; i++) wreq[p++] = g_req_host[i];
+    wreq[p++] = '\n';
+    wreq[p++] = '1'; wreq[p++] = '\n'; /* any_host = true */
+    for (uint32_t i = 0; i < g_req_headers_len; i++) wreq[p++] = g_req_headers[i];
+    wreq[p++] = '\n';
+    for (uint32_t i = 0; i < g_req_body_len; i++) wreq[p++] = g_req_body[i];
+    *out_len = p;
+    return wreq;
+}
+
+static uint32_t bw_alloc_mem(uint32_t alloc_fidx, uint32_t n) {
+    push((int64_t)(n > 0 ? n : 1));
+    push(16);
+    exec_func(alloc_fidx);
+    return (uint32_t)pop();
+}
+
+/*
+ * Native adapter for `anomalyco/blood-web` zero-import Cloudflare Worker `.wasm` modules.
+ * Supports both single-step `bw_http_handle` and multi-step `bw_http_start` / `bw_http_resume` /
+ * `bw_http_flush` / `bw_http_close` (including `FETCH` step resumption via Petard egress!).
+ */
+static void run_blood_web_worker(
+    uint32_t alloc_fidx,
+    uint32_t handle_fidx,
+    uint32_t start_fidx,
+    uint32_t resume_fidx,
+    uint32_t flush_fidx,
+    uint32_t close_fidx
+) {
+    uint32_t req_len = 0;
+    uint8_t *wreq = build_blood_web_req(&req_len);
+    uint32_t in_ptr = bw_alloc_mem(alloc_fidx, req_len);
+    mem_check(in_ptr, req_len);
+    for (uint32_t i = 0; i < req_len; i++) g_mem[in_ptr + i] = wreq[i];
+
+    if (start_fidx != 0xFFFFFFFFu && resume_fidx != 0xFFFFFFFFu) {
+        push((int64_t)in_ptr); push((int64_t)req_len);
+        exec_func(start_fidx);
+        int64_t handle = pop();
+
+        uint32_t req_id = 0;
+        uint32_t f_status = 0;
+        uint32_t f_body_ptr = bw_alloc_mem(alloc_fidx, 1);
+        uint32_t f_body_len = 0;
+
+        for (int step = 0; step < 8; step++) {
+            uint32_t out_cap = 32768;
+            uint32_t out_ptr = bw_alloc_mem(alloc_fidx, out_cap);
+            push(handle);
+            push((int64_t)req_id);
+            push((int64_t)f_status);
+            push((int64_t)f_body_ptr);
+            push((int64_t)f_body_len);
+            push((int64_t)out_ptr);
+            push((int64_t)out_cap);
+            exec_func(resume_fidx);
+            uint32_t need = (uint32_t)pop();
+            if (need > out_cap) {
+                out_cap = need;
+                out_ptr = bw_alloc_mem(alloc_fidx, out_cap);
+                if (flush_fidx != 0xFFFFFFFFu) {
+                    push(handle); push((int64_t)out_ptr); push((int64_t)out_cap);
+                    exec_func(flush_fidx);
+                    need = (uint32_t)pop();
+                } else {
+                    push(handle); push((int64_t)req_id); push((int64_t)f_status);
+                    push((int64_t)f_body_ptr); push((int64_t)f_body_len);
+                    push((int64_t)out_ptr); push((int64_t)out_cap);
+                    exec_func(resume_fidx);
+                    need = (uint32_t)pop();
+                }
+            }
+            mem_check(out_ptr, need);
+            const uint8_t *act = g_mem + out_ptr;
+            uint32_t nl = 0;
+            while (nl < need && act[nl] != '\n') nl++;
+            if (nl >= 6 && name_eq(act, 6, "FETCH ")) {
+                /* Format: FETCH <req_id> <ttl> <method> <url> */
+                uint32_t p = 6;
+                uint32_t next_id = 0;
+                while (p < nl && act[p] != ' ') {
+                    if (act[p] >= '0' && act[p] <= '9') next_id = next_id * 10 + (uint32_t)(act[p] - '0');
+                    p++;
+                }
+                if (p < nl) p++;
+                while (p < nl && act[p] != ' ') p++; /* skip ttl */
+                if (p < nl) p++;
+                uint32_t m_start = p;
+                while (p < nl && act[p] != ' ') p++;
+                uint32_t m_len = p - m_start;
+                if (p < nl) p++;
+                uint32_t u_start = p;
+                uint32_t u_len = (nl > u_start) ? (nl - u_start) : 0;
+
+                /* Invoke allowlisted Petard HTTP egress hostcall */
+                uint32_t hreq_len = m_len + 1 + u_len + 1;
+                uint8_t *hreq = (uint8_t *)halloc(hreq_len + 4);
+                for (uint32_t i = 0; i < m_len; i++) hreq[i] = act[m_start + i];
+                hreq[m_len] = ' ';
+                for (uint32_t i = 0; i < u_len; i++) hreq[m_len + 1 + i] = act[u_start + i];
+                hreq[m_len + 1 + u_len] = '\n';
+
+                uint8_t *hresp = (uint8_t *)halloc(16384);
+                petard_hvc_ret_t hr = petard_host_call(PETARD_FN_HTTP_FETCH, hreq, hreq_len, hresp, 16384);
+                req_id = next_id ? next_id : 1u;
+                if (hr.r1 != 0 || hr.r0 == 0 || (hr.r0 >= 4 && name_eq(hresp, 4, "ERR "))) {
+                    f_status = 0;
+                    f_body_len = (uint32_t)hr.r0;
+                    f_body_ptr = bw_alloc_mem(alloc_fidx, f_body_len);
+                    mem_check(f_body_ptr, f_body_len);
+                    for (uint32_t i = 0; i < f_body_len; i++) g_mem[f_body_ptr + i] = hresp[i];
+                } else {
+                    /* Petard HTTP_FETCH returns "<status_code>\n<body>" */
+                    uint32_t rp = 0;
+                    f_status = parse_u32_line(hresp, (uint32_t)hr.r0, &rp);
+                    f_body_len = ((uint32_t)hr.r0 > rp) ? ((uint32_t)hr.r0 - rp) : 0;
+                    f_body_ptr = bw_alloc_mem(alloc_fidx, f_body_len);
+                    mem_check(f_body_ptr, f_body_len);
+                    for (uint32_t i = 0; i < f_body_len; i++) g_mem[f_body_ptr + i] = hresp[rp + i];
+                }
+                continue;
+            }
+            emit_blood_web_action(act, need);
+            break;
+        }
+        if (close_fidx != 0xFFFFFFFFu) {
+            push(handle);
+            exec_func(close_fidx);
+            (void)pop();
+        }
+        petard_exit(0);
+    }
+
+    /* Single-step bw_http_handle(in_ptr, in_len, out_ptr, out_cap) -> need */
+    uint32_t out_cap = 32768;
+    uint32_t out_ptr = bw_alloc_mem(alloc_fidx, out_cap);
+    push((int64_t)in_ptr); push((int64_t)req_len); push((int64_t)out_ptr); push((int64_t)out_cap);
+    exec_func(handle_fidx);
+    uint32_t need = (uint32_t)pop();
+    if (need > out_cap) {
+        out_cap = need;
+        out_ptr = bw_alloc_mem(alloc_fidx, out_cap);
+        push((int64_t)in_ptr); push((int64_t)req_len); push((int64_t)out_ptr); push((int64_t)out_cap);
+        exec_func(handle_fidx);
+        need = (uint32_t)pop();
+    }
+    mem_check(out_ptr, need);
+    emit_blood_web_action(g_mem + out_ptr, need);
+    petard_exit(0);
+}
+
 void petard_entry(const petard_boot_info_t *boot) {
     g_heap = (uint8_t *)(uintptr_t)boot->heap_start;
     g_heap_cap = boot->heap_size;
     g_heap_pos = 0;
 
     uint64_t in_len = petard_input_len();
-    if (in_len < 8 || in_len > 524288) petard_abort(10, "wasm: bad module size", 21);
+    if (in_len < 8 || in_len > 2097152) petard_abort(10, "wasm: bad module size", 21);
     uint8_t *raw = (uint8_t *)halloc(in_len);
     uint64_t got = petard_read_in(raw, in_len, 0);
 
     const uint8_t *mod = raw;
     uint32_t len = (uint32_t)got;
 
-    /* Check for Workers HTTP envelope: "PTWKR01\n<wasm_len>\n<method>\n<path>\n<body_len>\n<wasm><body...>" */
-    if (got >= 8 && name_eq(raw, 8, "PTWKR01\n")) {
+    /* Check for Workers HTTP envelope (PTWKR02 or legacy PTWKR01) */
+    if (got >= 8 && name_eq(raw, 8, "PTWKR02\n")) {
+        uint32_t p = 8;
+        uint32_t wlen = parse_u32_line(raw, (uint32_t)got, &p);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_method, &g_req_method_len);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_host, &g_req_host_len);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_path, &g_req_path_len);
+        parse_str_line(raw, (uint32_t)got, &p, &g_req_query, &g_req_query_len);
+        uint32_t hlen = parse_u32_line(raw, (uint32_t)got, &p);
+        uint32_t blen = parse_u32_line(raw, (uint32_t)got, &p);
+        if (p + wlen <= (uint32_t)got) {
+            mod = raw + p;
+            len = wlen;
+            uint32_t hpos = p + wlen;
+            if (hpos + hlen <= (uint32_t)got) {
+                g_req_headers = raw + hpos;
+                g_req_headers_len = hlen;
+            }
+            uint32_t bpos = hpos + hlen;
+            if (bpos + blen <= (uint32_t)got) {
+                g_req_body = raw + bpos;
+                g_req_body_len = blen;
+            }
+        }
+    } else if (got >= 8 && name_eq(raw, 8, "PTWKR01\n")) {
         uint32_t p = 8;
         uint32_t wlen = parse_u32_line(raw, (uint32_t)got, &p);
         parse_str_line(raw, (uint32_t)got, &p, &g_req_method, &g_req_method_len);
@@ -670,7 +1087,9 @@ void petard_entry(const petard_boot_info_t *boot) {
         scan = send;
     }
 
-    uint64_t avail_bytes = (g_heap_cap > g_heap_pos + 16384ULL) ? (g_heap_cap - g_heap_pos - 16384ULL) : 65536ULL;
+    /* Leave 256 KB headroom for HTTP output/WorkerReq buffers */
+    uint64_t headroom = (g_heap_cap > 2097152ULL) ? 262144ULL : 16384ULL;
+    uint64_t avail_bytes = (g_heap_cap > g_heap_pos + headroom) ? (g_heap_cap - g_heap_pos - headroom) : 65536ULL;
     g_mem_max_pages = (uint32_t)(avail_bytes / 65536ULL);
     if (g_mem_max_pages < 1) g_mem_max_pages = 1;
     if (init_pages > g_mem_max_pages) petard_abort(1, "wasm: linear mem exceeds heap", 29);
@@ -681,6 +1100,12 @@ void petard_entry(const petard_boot_info_t *boot) {
     uint32_t pos = 8;
     uint32_t entry_fidx = 0xFFFFFFFFu;
     uint32_t ctors_fidx = 0xFFFFFFFFu;
+    uint32_t bw_alloc_fidx = 0xFFFFFFFFu;
+    uint32_t bw_handle_fidx = 0xFFFFFFFFu;
+    uint32_t bw_start_fidx = 0xFFFFFFFFu;
+    uint32_t bw_resume_fidx = 0xFFFFFFFFu;
+    uint32_t bw_flush_fidx = 0xFFFFFFFFu;
+    uint32_t bw_close_fidx = 0xFFFFFFFFu;
 
     while (pos < len) {
         uint8_t sec_id = mod[pos++];
@@ -690,7 +1115,7 @@ void petard_entry(const petard_boot_info_t *boot) {
 
         if (sec_id == 1) { /* Type */
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
-            for (uint32_t i = 0; i < cnt && g_ntypes < 128; i++) {
+            for (uint32_t i = 0; i < cnt && g_ntypes < 256; i++) {
                 (void)mod[pos++]; /* 0x60 */
                 uint32_t np = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                 pos += np;
@@ -713,8 +1138,13 @@ void petard_entry(const petard_boot_info_t *boot) {
                     else if (name_eq(np, nl, "write_mem")) imp = IMP_WRITE_MEM;
                     else if (name_eq(np, nl, "petard_write_out")) imp = IMP_PETARD_WRITE_OUT;
                     else if (name_eq(np, nl, "petard_req_method")) imp = IMP_PETARD_REQ_METHOD;
+                    else if (name_eq(np, nl, "petard_req_host")) imp = IMP_PETARD_REQ_HOST;
                     else if (name_eq(np, nl, "petard_req_path")) imp = IMP_PETARD_REQ_PATH;
+                    else if (name_eq(np, nl, "petard_req_query")) imp = IMP_PETARD_REQ_QUERY;
+                    else if (name_eq(np, nl, "petard_req_header")) imp = IMP_PETARD_REQ_HEADER;
                     else if (name_eq(np, nl, "petard_req_body")) imp = IMP_PETARD_REQ_BODY;
+                    else if (name_eq(np, nl, "petard_set_status")) imp = IMP_PETARD_SET_STATUS;
+                    else if (name_eq(np, nl, "petard_set_header")) imp = IMP_PETARD_SET_HEADER;
                     else if (name_eq(np, nl, "petard_kv_get")) imp = IMP_PETARD_KV_GET;
                     else if (name_eq(np, nl, "petard_kv_set")) imp = IMP_PETARD_KV_SET;
                     else if (name_eq(np, nl, "petard_http_get")) imp = IMP_PETARD_HTTP_GET;
@@ -726,12 +1156,12 @@ void petard_entry(const petard_boot_info_t *boot) {
             }
         } else if (sec_id == 3) { /* Function */
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
-            for (uint32_t i = 0; i < cnt && g_nfuncs < 256; i++) {
+            for (uint32_t i = 0; i < cnt && g_nfuncs < 1024; i++) {
                 g_funcs[g_nfuncs++].type_idx = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             }
         } else if (sec_id == 6) { /* Global */
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
-            for (uint32_t i = 0; i < cnt && g_nglobals < 64; i++) {
+            for (uint32_t i = 0; i < cnt && g_nglobals < 128; i++) {
                 pos += 2; /* valtype, mut */
                 uint8_t iop = mod[pos++];
                 int64_t val = 0;
@@ -748,6 +1178,12 @@ void petard_entry(const petard_boot_info_t *boot) {
                 uint32_t idx = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                 if (kind == 0) {
                     if (name_eq(np, nl, "__wasm_call_ctors")) ctors_fidx = idx;
+                    else if (name_eq(np, nl, "blood_alloc")) bw_alloc_fidx = idx;
+                    else if (name_eq(np, nl, "bw_http_handle")) bw_handle_fidx = idx;
+                    else if (name_eq(np, nl, "bw_http_start")) bw_start_fidx = idx;
+                    else if (name_eq(np, nl, "bw_http_resume")) bw_resume_fidx = idx;
+                    else if (name_eq(np, nl, "bw_http_flush")) bw_flush_fidx = idx;
+                    else if (name_eq(np, nl, "bw_http_close")) bw_close_fidx = idx;
                     else if (name_eq(np, nl, "main") || name_eq(np, nl, "_start") || name_eq(np, nl, "run")) {
                         entry_fidx = idx;
                     }
@@ -763,7 +1199,7 @@ void petard_entry(const petard_boot_info_t *boot) {
                 uint32_t ecnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                 for (uint32_t k = 0; k < ecnt; k++) {
                     uint32_t fi = (uint32_t)read_u32_leb(mod, sec_end, &pos);
-                    if (off + k < 256) {
+                    if (off + k < 1024) {
                         g_table[off + k] = fi;
                         if (off + k + 1 > g_table_len) g_table_len = off + k + 1;
                     }
@@ -809,6 +1245,11 @@ void petard_entry(const petard_boot_info_t *boot) {
         exec_func(ctors_fidx);
     }
 
+    /* Auto-detect `blood-web` zero-import Cloudflare Worker `.wasm`! */
+    if (bw_alloc_fidx != 0xFFFFFFFFu && (bw_handle_fidx != 0xFFFFFFFFu || (bw_start_fidx != 0xFFFFFFFFu && bw_resume_fidx != 0xFFFFFFFFu))) {
+        run_blood_web_worker(bw_alloc_fidx, bw_handle_fidx, bw_start_fidx, bw_resume_fidx, bw_flush_fidx, bw_close_fidx);
+    }
+
     if (entry_fidx == 0xFFFFFFFFu) {
         if (g_nfuncs > 0) entry_fidx = g_nimports;
         else petard_abort(13, "wasm: no entry function", 23);
@@ -818,5 +1259,6 @@ void petard_entry(const petard_boot_info_t *boot) {
     if (g_sp > 0) {
         print_i64(pop());
     }
+    flush_output();
     petard_exit(0);
 }

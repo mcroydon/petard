@@ -8,9 +8,10 @@
 
 listen = "127.0.0.1:8080"
 
-[pools.petard_workers]
+[[pools]]
+name = "petard_workers"
 backends = ["127.0.0.1:8477"]
 
 [[routes]]
-prefix = "/"
+path_prefix = "/"
 pool = "petard_workers"

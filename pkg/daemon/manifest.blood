@@ -72,6 +72,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
     let cur_host = ""
     let cur_src = ""
     let cur_image = ""
+    let cur_assets_dir = ""
+    let cur_spa_fallback = false
     let cur_pol = policy.SandboxPolicy.default_strict()
 
     let raw = std.bytes.of_str(text)
@@ -94,6 +96,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
                     host_match: cur_host.clone()
                     src_path: cur_src.clone()
                     image_path: cur_image.clone()
+                    assets_dir: cur_assets_dir.clone()
+                    spa_fallback: cur_spa_fallback
                     pol: clone_policy(cur_pol)
                 })
             }
@@ -104,6 +108,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
             cur_host = ""
             cur_src = ""
             cur_image = ""
+            cur_assets_dir = ""
+            cur_spa_fallback = false
             cur_pol = policy.SandboxPolicy.default_strict()
             cur_pol.timeout_ms = default_timeout_ms
             continue
@@ -142,6 +148,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
             else if key == "host" { cur_host = val }
             else if key == "src" { cur_src = val }
             else if key == "image" { cur_image = val }
+            else if key == "dir" || key == "assets_dir" { cur_assets_dir = val }
+            else if key == "spa_fallback" { cur_spa_fallback = (val == "true") }
             else if key == "timeout_ms" {
                 if parse_u64_strict(val) is .Some(v) { cur_pol.timeout_ms = v }
             } else if key == "allow_clock" { cur_pol.allow_clock = (val == "true") }
@@ -163,6 +171,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
             host_match: cur_host.clone()
             src_path: cur_src.clone()
             image_path: cur_image.clone()
+            assets_dir: cur_assets_dir.clone()
+            spa_fallback: cur_spa_fallback
             pol: clone_policy(cur_pol)
         })
     }

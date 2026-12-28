@@ -2,6 +2,24 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Structured HTTP Workers (`PTWKR02` / `PTHTTP01`) across Blood-to-Wasm & Lua (`pkg/daemon/http_worker.blood`, `guests/runtimes/`):**
+  - Workers can now control HTTP status codes (`200`, `201`, `302`, `404`, etc.), `Content-Type` (`application/json`, `text/html`, `application/wasm`, etc.), custom response headers (with hop-by-hop filtering & CRLF injection protection), and inspect `req_host`, `req_query`, and case-insensitive `req_header(name)`.
+  - 100% backward-compatible with v0.1/v0.2 plain-stdout workers (`PTWKR01` & raw payloads).
+- **Native `anomalyco/blood-web` Zero-Import Cloudflare Worker Support (`guests/runtimes/wasm_guest.c`):**
+  - Auto-detects compiled `blood-web` edge workers exporting `blood_alloc` + `bw_http_handle` or multi-step `bw_http_start` / `bw_http_resume` / `bw_http_flush` / `bw_http_close` and executes `WorkerReq` / `WorkerAction` (`REPLY`, `REPLY_B64`, `REDIRECT`, `ASSET`, `FETCH`) directly inside hardware-isolated HVF/KVM microVMs — zero JS shim, zero Node, zero Wrangler.
+  - Dynamic Wasm linear memory sizing (`6 MB` heap / `8 MB` max RAM for larger `blood-web` modules while keeping tiny workers at `2.5 MB` for sub-ms snapshots) and bumped Wasm interpreter table/function limits (`1024` functions/table entries, `4096`-deep stack).
+- **Jailed Static Asset Serving (`kind = "static"` & `assets_dir`):**
+  - Serve static sites and `blood-web` `web_build.Site` bundles directly from `workers.toml` with traversal/symlink rejection, full MIME types (`application/wasm`, `text/html`, etc.), immutable `Cache-Control` for `/assets/*`, `HEAD` support, and custom `404.html` fallback.
+  - Bumped `--workers N` Unix pool response buffer to `16 MB` for large `.wasm` islands and static assets.
+- **Pure-Blood Cloudflare Workers Umbrella Stack (`mcroydon/bloodmist`):**
+  - Verified live 4-layer stack (`bloodbal` → Unix socket → `petard --workers 4` → `blood-web` site & edge router + Blood-Wasm/Lua/native services → `bloodkey`).
+
+### Fixed
+- Fixed `examples/workers/bloodbal.toml` to use `[[pools]]` / `[[routes]]` (`path_prefix`) matching `bloodbal`'s TOML schema.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

@@ -35,3 +35,65 @@ image = "target/guests/sha256.bin"
     assert cfg.apps[1u64].kind == .Native
     assert cfg.apps[1u64].host_match == "sha.local"
 }
+
+test "parse_manifest supports static apps and assets_dir" {
+    let toml = """
+[[app]]
+name = "site"
+kind = "static"
+route = "/"
+dir = "dist"
+spa_fallback = true
+
+[[app]]
+name = "edge"
+kind = "wasm"
+route = "/app"
+src = "target/edge.wasm"
+assets_dir = "dist"
+"""
+    let cfg = daemon.parse_manifest(toml)?
+    assert cfg.apps.len() == 2u64
+    assert cfg.apps[0u64].kind == .Static
+    assert cfg.apps[0u64].assets_dir == "dist"
+    assert cfg.apps[0u64].spa_fallback
+    assert cfg.apps[1u64].kind == .Wasm
+    assert cfg.apps[1u64].assets_dir == "dist"
+}
+
+test "parse_worker_output handles PTHTTP01 HTTP, ASSET, and raw" {
+    let raw = std.bytes.of_str("hello plain")
+    assert daemon.parse_worker_output(raw) is .Raw
+
+    let framed = std.bytes.of_str("PTHTTP01\n201\nH:Content-Type: application/json\nH:X-Edge: bloodmist\nH:Content-Length: 999\n\n{\"ok\":true}")
+    match daemon.parse_worker_output(framed) {
+        .Http { status_code, content_type, extra_headers, body_offset } => {
+            assert status_code == 201u32
+            assert content_type == "application/json"
+            assert extra_headers == "X-Edge: bloodmist\r\n"
+            assert body_offset < framed.len()
+        }
+        _ => assert false
+    }
+
+    let asset = std.bytes.of_str("PTHTTP01\nASSET 1 1\nH:X-Custom: yes\n\n")
+    match daemon.parse_worker_output(asset) {
+        .Asset { immutable, noindex, extra_headers } => {
+            assert immutable
+            assert noindex
+            assert extra_headers == "X-Custom: yes\r\n"
+        }
+        _ => assert false
+    }
+}
+
+test "sanitize_rel_path blocks traversal and normalizes routes" {
+    assert daemon.sanitize_rel_path("/", "/") is .Some("")
+    assert daemon.sanitize_rel_path("/assets/app.wasm", "/") is .Some("assets/app.wasm")
+    assert daemon.sanitize_rel_path("/site/style.css", "/site") is .Some("style.css")
+    assert daemon.sanitize_rel_path("/../etc/passwd", "/") is .None
+    assert daemon.sanitize_rel_path("/%2e%2e/secret", "/") is .None
+    assert daemon.sanitize_rel_path("/foo\\bar", "/") is .None
+    assert daemon.mime_for_path("app.wasm") == "application/wasm"
+    assert daemon.mime_for_path("index.html") == "text/html; charset=utf-8"
+}
