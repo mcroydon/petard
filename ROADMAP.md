@@ -32,6 +32,7 @@
 - [ ] **`petard dev` hot-reload loop** & dynamic HTTP worker deploy API (`POST /v1/apps`)
 - [ ] **WASI Preview 1** support and expanded Lua stdlib (`table`, `string`, `math`, JSON)
 - [ ] **Cron & `bloodkey` Stream-triggered workers** alongside HTTP triggers, plus on-disk warm snapshot caching
+- [ ] **OpenTelemetry observability (`pkg/otel`):** Optional OTLP traces & metrics (cold boot, warm snapshot restore µs, guest run µs, hypercall counts, KV/HTTP egress spans) propagating W3C `traceparent` from `bloodbal` into worker runs
 - [ ] **Independent threat-model & hypervisor boundary audit**
 
 ## Explicit Non-Goals

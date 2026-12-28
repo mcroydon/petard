@@ -6,7 +6,7 @@ Package {
         Dep { name: "hv", allow_ffi: true }
         Dep { name: "loader" }
         Dep { name: "policy" }
-        Dep { name: "snapshot" }
+        Dep { name: "snapshot", allow_ffi: true }
         Dep { name: "kvclient" }
     ]
 }

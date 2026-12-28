@@ -3,6 +3,6 @@ Package {
     version: "0.3.0"
     deps: [
         Dep { name: "abi" }
-        Dep { name: "hv" }
+        Dep { name: "hv", allow_ffi: true }
     ]
 }
