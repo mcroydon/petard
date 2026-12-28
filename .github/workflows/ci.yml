@@ -56,8 +56,9 @@ jobs:
           blood build petard_cli.main -o target/petard
           chmod +x scripts/build_guests.sh scripts/build_wasm_workers.sh scripts/sign-macos.sh
           ./scripts/build_guests.sh
-          ./scripts/build_wasm_workers.sh
-          if [ "$(uname -s)" = "Darwin" ]; then
+          if [ "$(uname -s)" = "Linux" ]; then
+            ./scripts/build_wasm_workers.sh
+          else
             ./scripts/sign-macos.sh target/petard
           fi
 

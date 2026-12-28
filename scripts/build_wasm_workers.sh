@@ -7,6 +7,15 @@ mkdir -p "${OUT_DIR}"
 
 BLOOD_BIN="${BLOOD_BIN:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
 
+# On macOS, Xcode's Apple Clang lacks the wasm32 backend; auto-detect Homebrew LLVM clang if installed.
+if [[ "$(uname -s)" == "Darwin" && -z "${BLOOD_CC:-}" ]]; then
+    if [[ -x /opt/homebrew/opt/llvm/bin/clang ]]; then
+        export BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang
+    elif [[ -x /usr/local/opt/llvm/bin/clang ]]; then
+        export BLOOD_CC=/usr/local/opt/llvm/bin/clang
+    fi
+fi
+
 # Locate wasm-ld (native wasm-ld, Homebrew lld, or rustup rust-lld symlink)
 if [[ -z "${BLOOD_WASM_LD:-}" ]]; then
     if command -v wasm-ld >/dev/null 2>&1; then
