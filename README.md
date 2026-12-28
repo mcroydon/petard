@@ -116,7 +116,9 @@ python3 tools/conformance/runtimes_probe.py       # 8/8 Lua & Wasm inside hardwa
 
 ## Roadmap, Security & Changelog
 
-- [ROADMAP.md](ROADMAP.md) — planned milestones (`v0.2.0` multi-worker pools & Linux ARM64 KVM, `v0.3.0` WASI & persistent snapshots, `v0.4.0` unikernels & SDKs)
+`petard` stays laser-focused on **sub-millisecond hardware-isolated execution** — evolving toward a self-hosted **Cloudflare Workers-style stack in pure Blood** combining [`bloodbal`](https://github.com/mcroydon/bloodbal) (HTTP ingress & routing), **`petard`** (multi-worker pools, multi-app/port routing, WASI-HTTP & Blood/Wasm/Lua workers), and [`bloodkey`](https://github.com/mcroydon/bloodkey) (KV, cache, Pub/Sub & Streams state):
+
+- [ROADMAP.md](ROADMAP.md) — planned milestones (`v0.2.0` multi-app/port routing, multi-worker pools & `bloodkey` KV bridge, `v0.3.0` Blood-to-Wasm workers & WASI-HTTP, `v0.4.0` unified Blood Edge Stack)
 - [SECURITY.md](SECURITY.md) — threat model, hardware isolation boundaries, and hostile probe coverage
 - [CHANGELOG.md](CHANGELOG.md) — release history
 

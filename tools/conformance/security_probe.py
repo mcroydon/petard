@@ -40,23 +40,23 @@ def main():
     rc, d, ms = run_guest("hello")
     check(
         "func:hello",
-        rc == 0 and d["ok"] and d["output"] == "hello from petard hardware microVM!\n",
-        f"status={d['status']} boot={d['boot_ns']/1e3:.1f}us run={d['run_ns']/1e3:.1f}us",
+        rc == 0 and d["ok"] and d.get("output") == "hello from petard hardware microVM!\n",
+        f"status={d.get('status')} detail={d.get('detail','')} boot={d.get('boot_ns',0)/1e3:.1f}us run={d.get('run_ns',0)/1e3:.1f}us",
     )
 
     rc, d, ms = run_guest("echo_upper", ["--input", "hoist with his own petard 123!"])
     check(
         "func:echo_upper",
-        rc == 0 and d["ok"] and d["output"] == "HOIST WITH HIS OWN PETARD 123!",
-        f"out={d['output']!r}",
+        rc == 0 and d["ok"] and d.get("output") == "HOIST WITH HIS OWN PETARD 123!",
+        f"status={d.get('status')} detail={d.get('detail','')} out={d.get('output')!r}",
     )
 
     expected_sha = hashlib.sha256(b"petard hardware isolation").hexdigest() + "\n"
     rc, d, ms = run_guest("sha256", ["--input", "petard hardware isolation"])
     check(
         "func:sha256",
-        rc == 0 and d["ok"] and d["output"] == expected_sha,
-        f"sha256={d['output'].strip()[:16]}... run={d['run_ns']/1e3:.1f}us",
+        rc == 0 and d["ok"] and d.get("output") == expected_sha,
+        f"status={d.get('status')} detail={d.get('detail','')} sha256={d.get('output','').strip()[:16]}... run={d.get('run_ns',0)/1e3:.1f}us",
     )
 
     # Capability-gated clock + CSPRNG: denied by default, allowed with explicit flags

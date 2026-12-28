@@ -129,6 +129,12 @@ uint64_t petard_hv_create(int32_t *out_err) {
         close(kvm_fd);
         return 0;
     }
+#if defined(__x86_64__)
+    /* Required by Intel VT-x KVM before vCPU creation for unrestricted guest / TSS */
+    (void)ioctl(vm_fd, KVM_SET_TSS_ADDR, 0xfffbd000UL);
+    uint64_t ident_map = 0xfffbc000ULL;
+    (void)ioctl(vm_fd, KVM_SET_IDENTITY_MAP_ADDR, &ident_map);
+#endif
     int vcpu_fd = ioctl(vm_fd, KVM_CREATE_VCPU, 0);
     if (vcpu_fd < 0) {
         if (out_err) *out_err = -errno;
@@ -196,7 +202,7 @@ uint64_t petard_hv_create(int32_t *out_err) {
     }
     struct kvm_userspace_memory_region pt_reg = {
         .slot = 15,
-        .flags = KVM_MEM_READONLY,
+        .flags = 0, /* Writable by CPU hardware walker for A/D bits; unmapped in guest VA! */
         .guest_phys_addr = vm->pt_gpa,
         .memory_size = PETARD_PT_TOTAL_SZ,
         .userspace_addr = (uint64_t)(uintptr_t)vm->pt_host,
@@ -357,7 +363,7 @@ int32_t petard_hv_reset_vcpu(uint64_t handle, uint64_t entry_pc, uint64_t stack_
     /* PAE (bit 5) | OSFXSR (bit 9) | OSXMMEXCPT (bit 10) for full 64-bit SSE/XMM support */
     sregs.cr4 = (1ULL << 5) | (1ULL << 9) | (1ULL << 10);
     /* PE | MP | ET | NE | WP | PG (WP enforces read-only pages even in CPL0!) */
-    sregs.cr0 = 0x80050033ULL;
+    sregs.cr0 = 0x80010033ULL;
     sregs.efer = (1ULL << 8) | (1ULL << 10) | (1ULL << 11); /* LME | LMA | NXE */
     sregs.idt.base = 0;
     sregs.idt.limit = 0;
@@ -369,8 +375,18 @@ int32_t petard_hv_reset_vcpu(uint64_t handle, uint64_t entry_pc, uint64_t stack_
         .base = 0, .limit = 0xFFFFFFFFu, .selector = 0x10,
         .type = 3, .present = 1, .dpl = 0, .db = 1, .s = 1, .l = 0, .g = 1,
     };
+    struct kvm_segment tr = {
+        .base = 0, .limit = 0xFFFFu, .selector = 0x18,
+        .type = 11, .present = 1, .dpl = 0, .db = 0, .s = 0, .l = 0, .g = 0,
+    };
+    struct kvm_segment ldt = {
+        .base = 0, .limit = 0, .selector = 0,
+        .type = 2, .present = 0, .dpl = 0, .db = 0, .s = 0, .l = 0, .g = 0, .unusable = 1,
+    };
     sregs.cs = cs;
     sregs.ds = ds; sregs.es = ds; sregs.fs = ds; sregs.gs = ds; sregs.ss = ds;
+    sregs.tr = tr;
+    sregs.ldt = ldt;
     if (ioctl(vm->vcpu_fd, KVM_SET_SREGS, &sregs) < 0) return -errno;
 
     struct kvm_regs regs;
