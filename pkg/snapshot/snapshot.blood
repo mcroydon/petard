@@ -1,0 +1,19 @@
+/// In-memory vCPU + writable guest RAM snapshot for sub-millisecond warm resets.
+/// Because code & rodata pages are strictly hardware-enforced read-only (W^X),
+/// restoring a snapshot only needs to copy back writable regions and reload vCPU registers.
+namespace snapshot
+
+pub struct VmSnapshot {
+    pub vcpu: hv.RawVcpuState
+    pub writable_ram: Vec<u8>
+    pub entry_pc: u64
+    pub heap_start: u64
+    pub heap_size: u64
+    pub stack_bottom: u64
+    pub stack_top: u64
+    pub total_mapped_bytes: u64
+}
+
+pub fn VmSnapshot.size_bytes(snap: VmSnapshot) -> u64 {
+    snap.writable_ram.len()
+}

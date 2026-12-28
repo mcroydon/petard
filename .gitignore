@@ -1,0 +1,11 @@
+target/
+.blood/
+.cache/
+*.o
+*.elf
+*.bin
+*.macho
+*.dSYM/
+.DS_Store
+__pycache__/
+*.pyc

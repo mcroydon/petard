@@ -1,0 +1,153 @@
+/// Petard Guest/Host Hypercall ABI, canonical memory layout constants, and VM exit reasons.
+namespace abi
+
+pub const PETARD_VERSION: str = "0.1.0"
+pub const ABI_VERSION: u32 = 1u32
+pub const HYPERCALL_IMM: u16 = 0x051Bu16
+
+// Canonical Guest Physical Address (GPA / IPA) Layout — 16 KB aligned (compatible with both Apple Silicon 16 KB and x86_64 4 KB pages)
+pub const PAGE_SIZE: u64 = 16_384u64
+pub const GUARD_NULL_START: u64 = 0x0000_0000u64
+pub const GUARD_NULL_SIZE: u64 = 0x0001_0000u64  // 64 KB unmapped null-deref guard
+
+pub const BOOT_INFO_GPA: u64 = 0x0001_0000u64    // 64 KB R-- boot info + read-only input metadata
+pub const BOOT_INFO_SIZE: u64 = 0x0001_0000u64
+
+pub const CODE_BASE_GPA: u64 = 0x0002_0000u64    // Default guest code base (R-X, hardware W^X)
+pub const GUARD_GAP_SIZE: u64 = 0x0001_0000u64   // 64 KB unmapped guard between code/data and heap/stack
+pub const DEFAULT_STACK_SIZE: u64 = 0x0004_0000u64 // 256 KB guest stack (RW-, NX)
+pub const DEFAULT_HEAP_SIZE: u64 = 0x0010_0000u64  // 1 MB guest heap (RW-, NX)
+
+// Hypercall opcodes passed in X0 (ARM64) or RAX (x86_64)
+pub const HC_EXIT: u64 = 0u64
+pub const HC_WRITE_OUT: u64 = 1u64
+pub const HC_READ_IN: u64 = 2u64
+pub const HC_HOST_CALL: u64 = 3u64
+pub const HC_ABORT: u64 = 4u64
+pub const HC_LOG: u64 = 5u64
+pub const HC_INPUT_LEN: u64 = 6u64
+
+// Built-in capability-gated host function IDs for HC_HOST_CALL
+pub const HOST_FN_CLOCK_NS: u64 = 1u64
+pub const HOST_FN_RANDOM_BYTES: u64 = 2u64
+pub const HOST_FN_KV_GET: u64 = 3u64
+pub const HOST_FN_KV_SET: u64 = 4u64
+pub const HOST_FN_HTTP_FETCH: u64 = 5u64
+
+// Guest memory region permission bits (matching petard_hv.h)
+pub const MEM_READ: u32 = 1u32
+pub const MEM_WRITE: u32 = 2u32
+pub const MEM_EXEC: u32 = 4u32
+
+// Target architecture IDs returned by hypervisor shim
+pub const ARCH_UNKNOWN: u32 = 0u32
+pub const ARCH_ARM64: u32 = 1u32
+pub const ARCH_X86_64: u32 = 2u32
+
+// Exit codes returned by `petard_hv_run`
+pub const EXIT_HYPERCALL: u32 = 1u32
+pub const EXIT_TIMEOUT: u32 = 2u32
+pub const EXIT_DATA_ABORT: u32 = 3u32
+pub const EXIT_INSN_ABORT: u32 = 4u32
+pub const EXIT_HALT: u32 = 5u32
+pub const EXIT_ILLEGAL_INSN: u32 = 6u32
+pub const EXIT_UNKNOWN: u32 = 7u32
+pub const EXIT_ERROR: u32 = 8u32
+
+/// Align `v` up to a multiple of `align` (must be power of two).
+pub fn align_up(v: u64, align: u64) -> u64 {
+    let mask = align - 1u64
+    (v + mask) & (18_446_744_073_709_551_615u64 - mask)
+}
+
+/// Align `v` down to a multiple of `align` (must be power of two).
+pub fn align_down(v: u64, align: u64) -> u64 {
+    let mask = align - 1u64
+    v & (18_446_744_073_709_551_615u64 - mask)
+}
+
+/// High-level exit reason decoded from the hypervisor backend.
+@derive(Eq, Show, Copy)
+pub enum VmExitKind {
+    Hypercall
+    Timeout
+    DataAbort
+    InsnAbort
+    Halt
+    IllegalInsn
+    Unknown
+    Error
+}
+
+pub fn exit_kind_from_code(code: u32) -> VmExitKind {
+    if code == EXIT_HYPERCALL { .Hypercall }
+    else if code == EXIT_TIMEOUT { .Timeout }
+    else if code == EXIT_DATA_ABORT { .DataAbort }
+    else if code == EXIT_INSN_ABORT { .InsnAbort }
+    else if code == EXIT_HALT { .Halt }
+    else if code == EXIT_ILLEGAL_INSN { .IllegalInsn }
+    else if code == EXIT_ERROR { .Error }
+    else { .Unknown }
+}
+
+/// Architecture-independent boot info structure written at `BOOT_INFO_GPA` (`0x10000`, R--).
+/// Guests can read this directly via `sdk/petard_guest.h`.
+/// All fields are little-endian `u64` (64 bytes total).
+@derive(Copy)
+pub struct BootInfo {
+    pub magic: u64
+    pub abi_version: u64
+    pub heap_start: u64
+    pub heap_size: u64
+    pub stack_bottom: u64
+    pub stack_top: u64
+    pub input_len: u64
+    pub flags: u64
+}
+
+pub const BOOT_INFO_MAGIC: u64 = 0x5045_5441_5244_3031u64 // "PETARD01"
+
+priv fn push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    for i in 0u64..8u64 {
+        out.push_byte(((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+}
+
+pub fn BootInfo.encode(b: BootInfo) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_u64_le(mut out, b.magic)
+    push_u64_le(mut out, b.abi_version)
+    push_u64_le(mut out, b.heap_start)
+    push_u64_le(mut out, b.heap_size)
+    push_u64_le(mut out, b.stack_bottom)
+    push_u64_le(mut out, b.stack_top)
+    push_u64_le(mut out, b.input_len)
+    push_u64_le(mut out, b.flags)
+    out
+}
+
+pub fn arch_name(arch: u32) -> str {
+    if arch == ARCH_ARM64 { "arm64" }
+    else if arch == ARCH_X86_64 { "x86_64" }
+    else { "unknown" }
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    if v == 0u64 { return "0x0" }
+    let rev = Vec.new<u8>()
+    let cur = v
+    while cur > 0u64 {
+        rev.push(digits[cur & 15u64])
+        cur = cur >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + 2u64)
+    out.push_byte(48u8)
+    out.push_byte(120u8)
+    let i = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(rev[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0x?" }
+}

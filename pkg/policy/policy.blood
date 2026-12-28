@@ -1,0 +1,54 @@
+/// Default-deny capability policy and hard resource budgets for a Petard microVM sandbox.
+namespace policy
+
+pub struct SandboxPolicy {
+    pub max_memory_bytes: u64
+    pub heap_size: u64
+    pub stack_size: u64
+    pub timeout_ms: u64
+    pub max_hypercalls: u64
+    pub max_output_bytes: u64
+    pub max_log_bytes: u64
+    pub allow_clock: bool
+    pub allow_random: bool
+    pub allow_kv: bool
+    pub allow_http: bool
+    pub allowed_http_hosts: Vec<str>
+}
+
+/// Strict default-deny policy: 4 MB max RAM, 250 ms hard timeout, 10k hypercalls,
+/// 1 MB output cap, zero host capabilities granted.
+pub fn SandboxPolicy.default_strict() -> SandboxPolicy {
+    SandboxPolicy {
+        max_memory_bytes: 4u64 * 1024u64 * 1024u64
+        heap_size: abi.DEFAULT_HEAP_SIZE
+        stack_size: abi.DEFAULT_STACK_SIZE
+        timeout_ms: 250u64
+        max_hypercalls: 10_000u64
+        max_output_bytes: 1024u64 * 1024u64
+        max_log_bytes: 64u64 * 1024u64
+        allow_clock: false
+        allow_random: false
+        allow_kv: false
+        allow_http: false
+        allowed_http_hosts: Vec.new<str>()
+    }
+}
+
+pub fn SandboxPolicy.is_host_fn_allowed(p: SandboxPolicy, fn_id: u64) -> bool {
+    if fn_id == abi.HOST_FN_CLOCK_NS { p.allow_clock }
+    else if fn_id == abi.HOST_FN_RANDOM_BYTES { p.allow_random }
+    else if fn_id == abi.HOST_FN_KV_GET || fn_id == abi.HOST_FN_KV_SET { p.allow_kv }
+    else if fn_id == abi.HOST_FN_HTTP_FETCH { p.allow_http }
+    else { false }
+}
+
+pub fn SandboxPolicy.is_http_host_allowed(p: SandboxPolicy, host: str) -> bool {
+    if !p.allow_http { return false }
+    for i in 0u64..p.allowed_http_hosts.len() {
+        if p.allowed_http_hosts[i] == host {
+            return true
+        }
+    }
+    false
+}

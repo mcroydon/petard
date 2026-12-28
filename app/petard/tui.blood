@@ -1,0 +1,144 @@
+/// Live ANSI terminal dashboard (`petard top` / `petard --tui`) polling `/v1/metrics`.
+namespace petard_cli
+
+priv fn fetch_http_get(host: str, port: u16, path: str) -> Option<str> needs { std.sys.Net } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip(host, port)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let timeout = std.os.Timespec { sec: 1i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let req = "GET ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
+    let sent = try { std.sys.Net.send(fd, std.bytes.of_str(req))?; true } catch { std.sys.IoError { .. } => false }
+    if !sent {
+        let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        return .None
+    }
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
+    while raw.len() < 65536u64 {
+        let n = try { std.sys.Net.recv_upto(fd, mut raw, 8192u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    let v = raw.view_of()
+    let body_start: u64 = 0u64
+    if v.len() >= 4u64 {
+        for i in 0u64..(v.len() - 3u64) {
+            if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 {
+                body_start = i + 4u64
+                break
+            }
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(v.len() - body_start)
+    for i in body_start..v.len() { b.push_byte(v[i]) }
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn json_find_val(json: str, key: str) -> str {
+    let jb = std.bytes.of_str(json)
+    let pat = std.bytes.of_str("\"${key}\":")
+    if jb.len() < pat.len() { return "-" }
+    for i in 0u64..(jb.len() - pat.len()) {
+        let matched = for j in 0u64..pat.len() {
+            if jb[i + j] != pat[j] { break false }
+        } else {
+            true
+        }
+        if matched {
+            let p = i + pat.len()
+            if p >= jb.len() { return "-" }
+            if jb[p] == 34u8 {
+                let start = p + 1u64
+                let end = start
+                while end < jb.len() && jb[end] != 34u8 { end = end + 1u64 }
+                let out = std.bytes.Bytes.with_capacity(end - start)
+                for k in start..end { out.push_byte(jb[k]) }
+                return try { out.to_str()? } catch { std.Malformed { .. } => "-" }
+            } else {
+                let end = p
+                while end < jb.len() && jb[end] != 44u8 && jb[end] != 125u8 && jb[end] != 93u8 { end = end + 1u64 }
+                let out = std.bytes.Bytes.with_capacity(end - p)
+                for k in p..end { out.push_byte(jb[k]) }
+                return try { out.to_str()? } catch { std.Malformed { .. } => "-" }
+            }
+        }
+    }
+    "-"
+}
+
+pub fn cmd_tui(args: [str]) -> i32 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let host = "127.0.0.1"
+    let port: u16 = 8477u16
+    let once = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--once" {
+            once = true
+            i = i + 1u64
+        } else if a == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) {
+                if v > 0u64 && v <= 65535u64 { port = v.to_u16() }
+            }
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    while true {
+        let body_opt = fetch_http_get(host, port, "/v1/metrics")
+        if !once {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\x1b[2J\x1b[H"))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        println("\x1b[1;31mPETARD\x1b[0m ${abi.PETARD_VERSION} — Hardware Nano-VMM Live Dashboard (http://${host}:${port})")
+        println("==========================================================================")
+        match body_opt {
+            .Some(json) => {
+                let arch = json_find_val(json, "arch")
+                let img = json_find_val(json, "image")
+                let uptime_ms = json_find_val(json, "uptime_ms")
+                let mapped_kb = json_find_val(json, "mapped_kb")
+                let snap_kb = json_find_val(json, "snap_kb")
+                let total = json_find_val(json, "total_runs")
+                let ok_r = json_find_val(json, "ok_runs")
+                let fault_r = json_find_val(json, "fault_runs")
+                let to_r = json_find_val(json, "timeout_runs")
+                let den_r = json_find_val(json, "denied_runs")
+                let hcs = json_find_val(json, "total_hypercalls")
+                let avg_us = json_find_val(json, "avg_us")
+                let last_us = json_find_val(json, "last_us")
+                let max_us = json_find_val(json, "max_us")
+                let kv_ops = json_find_val(json, "kv_ops")
+                let http_ok = json_find_val(json, "http_calls")
+                let http_den = json_find_val(json, "http_denied")
+                println("  Status:      \x1b[1;32mONLINE\x1b[0m   Arch: ${arch}   Uptime: ${uptime_ms} ms")
+                println("  Image:       ${img}")
+                println("  Memory:      Mapped=${mapped_kb} KB (W^X + guard pages)   Warm Snapshot=${snap_kb} KB")
+                println("--------------------------------------------------------------------------")
+                println("  Runs:        Total=${total}   \x1b[32mOK=${ok_r}\x1b[0m   \x1b[31mFault=${fault_r}\x1b[0m   \x1b[33mTimeout=${to_r}\x1b[0m   \x1b[35mDenied=${den_r}\x1b[0m")
+                println("  Latency:     Last=${last_us} us   Avg=${avg_us} us   Max=${max_us} us")
+                println("  Host Bridge: Hypercalls=${hcs}   KV Ops=${kv_ops}   HTTP OK=${http_ok}   HTTP Denied=${http_den}")
+                println("==========================================================================")
+            }
+            .None => {
+                println("  Status:      \x1b[1;31mDISCONNECTED\x1b[0m (cannot reach http://${host}:${port}/v1/metrics)")
+                println("  Start daemon with: petard daemon --image <guest.bin> --port ${port}")
+                if once { return 1i32 }
+            }
+        }
+        if once { return 0i32 }
+        std.sys.Clock.sleep(std.time.millis(500i64))
+    }
+    0i32
+}

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build & Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Clang and LLD on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Enable /dev/kvm access on Linux runner
+        if: runner.os == 'Linux'
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+            ls -la /dev/kvm
+          else
+            echo "/dev/kvm not present on this runner"
+          fi
+
+      - name: Setup Blood toolchain (pinned to workspace.blood)
+        uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+
+      - name: Typecheck, lint, and unit tests
+        run: |
+          blood check
+          blood test
+          out=$(blood lint 2>&1 | grep -E '^(app|pkg)/' || true)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Build petard binary and freestanding guests
+        run: |
+          mkdir -p target
+          blood build petard_cli.main -o target/petard
+          chmod +x scripts/build_guests.sh scripts/sign-macos.sh
+          ./scripts/build_guests.sh
+          if [ "$(uname -s)" = "Darwin" ]; then
+            ./scripts/sign-macos.sh target/petard
+          fi
+
+      - name: Inspect built guest images (W^X loader check)
+        run: |
+          ./target/petard inspect target/guests/hello.bin
+          ./target/petard inspect target/guests/sha256.bin
+          ./target/petard inspect target/guests/lua_guest.bin
+          ./target/petard inspect target/guests/wasm_guest.bin
+
+      - name: Run live hardware microVM conformance & hostile security probes
+        run: |
+          if ./target/petard check-hv; then
+            python3 tools/conformance/security_probe.py
+            python3 tools/conformance/daemon_egress_probe.py
+            python3 tools/conformance/runtimes_probe.py
+            ./target/petard bench target/guests/hello.bin --cold-iters 10 --iters 200
+          else
+            echo "Hardware virtualization unavailable on this runner; skipping live VM probes"
+          fi

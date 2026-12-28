@@ -1,0 +1,23 @@
+Package {
+    name: "hv"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "abi" }
+    ]
+    ffi: Ffi {
+        symbols: ["petard_hv_*"]
+        macos: Link {
+            c_sources: ["c/petard_hv_macos.c"]
+            include_dirs: ["c"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+            frameworks: ["Hypervisor"]
+            ld_flags: ["-pthread"]
+        }
+        linux: Link {
+            c_sources: ["c/petard_hv_linux.c"]
+            include_dirs: ["c"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

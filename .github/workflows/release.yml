@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Release Binary (${{ matrix.target_suffix }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target_suffix: macos-arm64
+          - os: ubuntu-24.04
+            target_suffix: linux-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Clang and LLD on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+
+      - name: Setup Blood toolchain (pinned to workspace.blood)
+        uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+
+      - name: Verify check, lint, and tests
+        run: |
+          blood check
+          blood test
+          out=$(blood lint 2>&1 | grep -E '^(app|pkg)/' || true)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Build optimized release binary
+        env:
+          SUFFIX: ${{ matrix.target_suffix }}
+        run: |
+          mkdir -p dist target
+          blood build petard_cli.main --opt 3 --lto thin -o "dist/petard-$SUFFIX"
+          chmod +x "dist/petard-$SUFFIX" scripts/build_guests.sh scripts/sign-macos.sh
+          if [ "$(uname -s)" = "Darwin" ]; then
+            ./scripts/sign-macos.sh "dist/petard-$SUFFIX"
+          fi
+          cp "dist/petard-$SUFFIX" target/petard
+          ./scripts/build_guests.sh
+          ./target/petard inspect target/guests/hello.bin
+          if ./target/petard check-hv; then
+            python3 tools/conformance/security_probe.py
+            python3 tools/conformance/daemon_egress_probe.py
+            python3 tools/conformance/runtimes_probe.py
+          fi
+
+      - name: Compute SHA256 checksum
+        env:
+          SUFFIX: ${{ matrix.target_suffix }}
+        run: |
+          cd dist
+          shasum -a 256 "petard-$SUFFIX" > "petard-${SUFFIX}.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: petard-${{ matrix.target_suffix }}
+          path: |
+            dist/petard-${{ matrix.target_suffix }}
+            dist/petard-${{ matrix.target_suffix }}.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          ls -la
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
+          gh release create "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            dist/petard-macos-arm64 \
+            dist/petard-linux-x86_64 \
+            dist/SHA256SUMS.txt \
+            --title "petard $RELEASE_TAG" \
+            --notes "Built with Blood $PIN. Prebuilt binaries for macOS ARM64 (signed with com.apple.security.hypervisor) and Linux x86_64 (/dev/kvm). See CHANGELOG.md for details."

@@ -1,0 +1,11 @@
+Package {
+    name: "petard"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "abi" }
+        Dep { name: "hv", allow_ffi: true }
+        Dep { name: "loader" }
+        Dep { name: "policy" }
+        Dep { name: "snapshot" }
+    ]
+}

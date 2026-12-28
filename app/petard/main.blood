@@ -1,0 +1,620 @@
+/// Petard CLI — sub-millisecond hardware-isolated nano-VMM.
+///
+/// Commands:
+///   petard check-hv
+///   petard inspect <image>
+///   petard run <image> [flags...]
+///   petard bench <image> [--iters N] [--cold-iters N] [--input STR]
+///   petard daemon --image <image> [--bind 127.0.0.1] [--port 8477] [policy flags...]
+///   petard top | --tui [--host 127.0.0.1] [--port 8477] [--once]
+namespace petard_cli
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("petard: stdout write failed")
+    }
+}
+
+priv fn eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn perms_str(p: u32) -> str {
+    let r = if (p & abi.MEM_READ) != 0u32 { "R" } else { "-" }
+    let w = if (p & abi.MEM_WRITE) != 0u32 { "W" } else { "-" }
+    let x = if (p & abi.MEM_EXEC) != 0u32 { "X" } else { "-" }
+    "${r}${w}${x}"
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_secret_kv(raw: str) -> Option<petard.SecretHeader> {
+    let b = std.bytes.of_str(raw)
+    let eq: u64 = b.len()
+    for i in 0u64..b.len() {
+        if b[i] == 61u8 { eq = i; break }
+    }
+    if eq == 0u64 || eq + 1u64 >= b.len() { return .None }
+    let nb = std.bytes.Bytes.with_capacity(eq)
+    for i in 0u64..eq { nb.push_byte(b[i]) }
+    let vb = std.bytes.Bytes.with_capacity(b.len() - eq - 1u64)
+    for i in (eq + 1u64)..b.len() { vb.push_byte(b[i]) }
+    let name = try { nb.to_str()? } catch { std.Malformed { .. } => return .None }
+    let val = try { vb.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(petard.SecretHeader { name: name, value: val })
+}
+
+priv fn sort_u64(mut arr: Vec<u64>) {
+    let n = arr.len()
+    for i in 1u64..n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64] > key {
+            arr[j] = arr[j - 1u64]
+            j = j - 1u64
+        }
+        arr[j] = key
+    }
+}
+
+priv fn fmt_us(ns: u64) -> str {
+    let us_int = ns / 1000u64
+    let us_frac = (ns % 1000u64) / 100u64
+    "${us_int}.${us_frac} us"
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    println("petard ${abi.PETARD_VERSION} — sub-millisecond hardware-isolated nano-VMM")
+    println("")
+    println("Usage:")
+    println("  petard check-hv")
+    println("  petard inspect <image>")
+    println("  petard run <image> [--input STR | --input-file PATH] [--timeout-ms N] [--max-mem-kb N] [--max-out-kb N]")
+    println("                     [--allow-clock] [--allow-random] [--allow-kv]")
+    println("                     [--allow-http-host HOST] [--secret NAME=VAL] [--json]")
+    println("  petard lua <script.lua | -e CODE> [--guest target/guests/lua_guest.bin] [--timeout-ms N] [--json]")
+    println("  petard wasm <module.wasm> [--guest target/guests/wasm_guest.bin] [--timeout-ms N] [--json]")
+    println("  petard bench <image> [--iters N] [--cold-iters N] [--input STR]")
+    println("  petard daemon --image <image> [--bind 127.0.0.1] [--port 8477] [policy flags...]")
+    println("  petard top | --tui [--host 127.0.0.1] [--port 8477] [--once]")
+}
+
+priv fn cmd_check_hv() -> i32 needs { hv.Sys, std.sys.Stdio } {
+    let avail = hv.host_available()
+    let arch = hv.host_arch()
+    let pg = hv.host_page_size()
+    println("petard ${abi.PETARD_VERSION} hypervisor probe:")
+    println("  arch:        ${abi.arch_name(arch)}")
+    println("  page_size:   ${pg} bytes")
+    println("  hv_support:  ${avail}")
+    if !avail {
+        eprintln("ERROR: hardware hypervisor is not available on this host")
+        return 1i32
+    }
+    let vm_ok = try {
+        let vm = hv.Vm.create()?
+        hv.Vm.close(move vm)
+        true
+    } catch {
+        hv.Error { detail, .. } => {
+            eprintln("  vm_create:   FAILED (${detail})")
+            false
+        }
+    }
+    if !vm_ok { return 1i32 }
+    println("  vm_create:   OK (hardware isolation active)")
+    0i32
+}
+
+priv fn cmd_inspect(path: str) -> i32 needs { hv.Sys, std.sys.Fs, std.sys.Stdio } {
+    let data = try {
+        std.sys.Fs.read_regular_bounded(path, 32u64 * 1024u64 * 1024u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprintln("ERROR: cannot read image '${path}'")
+            return 1i32
+        }
+    }
+    let opts = loader.LoadOptions.default_options(hv.host_arch())
+    let plan = try {
+        loader.load_image(data.view_of(), opts)?
+    } catch {
+        loader.LoadError { detail } => {
+            eprintln("ERROR: ${detail}")
+            return 1i32
+        }
+    }
+    println("Image: ${path} (${data.len()} bytes)")
+    println("  format:       ${plan.format}")
+    println("  arch:         ${abi.arch_name(plan.arch)}")
+    println("  entry_pc:     ${abi.hex_u64(plan.entry_pc)}")
+    println("  total_mapped: ${plan.total_mapped_bytes / 1024u64} KB (${plan.total_mapped_bytes} bytes)")
+    println("  heap:         ${abi.hex_u64(plan.heap_start)} .. ${abi.hex_u64(plan.heap_start + plan.heap_size)} (${plan.heap_size / 1024u64} KB)")
+    println("  stack:        ${abi.hex_u64(plan.stack_bottom)} .. ${abi.hex_u64(plan.stack_top)} (${(plan.stack_top - plan.stack_bottom) / 1024u64} KB)")
+    println("  regions (W^X verified):")
+    for i in 0u64..plan.regions.len() {
+        let r = plan.regions[i]
+        println("    [${perms_str(r.perms)}] ${abi.hex_u64(r.gpa)} .. ${abi.hex_u64(r.gpa + r.size)} (${r.size / 1024u64} KB) ${r.label}")
+    }
+    0i32
+}
+
+priv fn json_escape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 34u8 { out.push_byte(92u8); out.push_byte(34u8) }
+        else if c == 92u8 { out.push_byte(92u8); out.push_byte(92u8) }
+        else if c == 10u8 { out.push_byte(92u8); out.push_byte(110u8) }
+        else if c == 13u8 { out.push_byte(92u8); out.push_byte(114u8) }
+        else if c == 9u8 { out.push_byte(92u8); out.push_byte(116u8) }
+        else if c >= 32u8 && c < 127u8 { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<escaped>" }
+}
+
+priv fn vec_to_lossy_str(v: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0u64..v.len() { b.push_byte(v[i]) }
+    try { b.to_str()? } catch { std.Malformed { .. } => "<binary:${v.len()}B>" }
+}
+
+priv fn cmd_run(args: [str]) -> i32 needs {
+    hv.Sys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns
+} {
+    if args.len() < 2u64 {
+        eprintln("Usage: petard run <image> [--input STR] [--timeout-ms N] [--allow-clock] [--allow-random] [--allow-kv] [--allow-http-host HOST] [--secret NAME=VAL] [--json]")
+        return 2i32
+    }
+    let path = args[1u64]
+    let input_str = ""
+    let input_file = ""
+    let pol = policy.SandboxPolicy.default_strict()
+    let bridge = petard.HostBridge.empty()
+    let json_mode = false
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--input" && i + 1u64 < args.len() {
+            input_str = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--input-file" && i + 1u64 < args.len() {
+            input_file = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--timeout-ms" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { pol.timeout_ms = v }
+            i = i + 2u64
+        } else if a == "--max-mem-kb" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { pol.max_memory_bytes = v * 1024u64 }
+            i = i + 2u64
+        } else if a == "--max-out-kb" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { pol.max_output_bytes = v * 1024u64 }
+            i = i + 2u64
+        } else if a == "--max-hypercalls" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { pol.max_hypercalls = v }
+            i = i + 2u64
+        } else if a == "--allow-clock" {
+            pol.allow_clock = true
+            i = i + 1u64
+        } else if a == "--allow-random" {
+            pol.allow_random = true
+            i = i + 1u64
+        } else if a == "--allow-kv" {
+            pol.allow_kv = true
+            i = i + 1u64
+        } else if a == "--allow-http-host" && i + 1u64 < args.len() {
+            pol.allow_http = true
+            pol.allowed_http_hosts.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--secret" && i + 1u64 < args.len() {
+            if parse_secret_kv(args[i + 1u64]) is .Some(sec) {
+                bridge.secrets.push(move sec)
+            }
+            i = i + 2u64
+        } else if a == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else {
+            eprintln("ERROR: unknown flag '${a}'")
+            return 2i32
+        }
+    }
+
+    let img = try {
+        std.sys.Fs.read_regular_bounded(path, 32u64 * 1024u64 * 1024u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprintln("ERROR: cannot read image '${path}'")
+            return 1i32
+        }
+    }
+
+    let t_boot0 = std.sys.Clock.now()
+    let sb = try {
+        petard.Sandbox.load(img.view_of(), move pol)?
+    } catch {
+        petard.SandboxError { detail } => {
+            if json_mode {
+                println("{\"ok\":false,\"status\":\"load_error\",\"detail\":\"${json_escape(detail)}\"}")
+            } else {
+                eprintln("ERROR: ${detail}")
+            }
+            return 1i32
+        }
+    }
+    let boot_ns = std.sys.Clock.now() - t_boot0
+    let mapped_bytes = sb.plan.total_mapped_bytes
+
+    let input_bytes = if input_file != "" {
+        let fb = try {
+            std.sys.Fs.read_regular_bounded(input_file, 1024u64 * 1024u64)?
+        } catch {
+            std.sys.IoError { .. } => {
+                petard.Sandbox.close(move sb)
+                eprintln("ERROR: cannot read input file '${input_file}'")
+                return 1i32
+            }
+        }
+        let v = Vec.with_capacity<u8>(fb.len())
+        let fv = fb.view_of()
+        for k in 0u64..fv.len() { v.push(fv[k]) }
+        v
+    } else {
+        std.bytes.of_str(input_str)
+    }
+
+    let res = try {
+        sb.run_with_bridge(input_bytes, mut bridge)?
+    } catch {
+        petard.SandboxError { detail } => {
+            petard.Sandbox.close(move sb)
+            if json_mode {
+                println("{\"ok\":false,\"status\":\"runtime_error\",\"detail\":\"${json_escape(detail)}\"}")
+            } else {
+                eprintln("ERROR: ${detail}")
+            }
+            return 1i32
+        }
+    }
+    petard.Sandbox.close(move sb)
+
+    let out_s = vec_to_lossy_str(res.output)
+    let log_s = vec_to_lossy_str(res.logs)
+    let status_lbl = res.status.label()
+    let ok = res.status.is_ok()
+
+    if json_mode {
+        println("{\"ok\":${ok},\"status\":\"${json_escape(status_lbl)}\",\"output\":\"${json_escape(out_s)}\",\"logs\":\"${json_escape(log_s)}\",\"hypercalls\":${res.hypercalls},\"boot_ns\":${boot_ns},\"run_ns\":${res.elapsed_ns},\"mapped_bytes\":${mapped_bytes}}")
+    } else {
+        if res.output.len() > 0u64 {
+            try {
+                std.sys.Stdio.write_out(res.output)?
+            } catch {
+                std.sys.IoError { .. } => eprintln("petard: failed writing guest output")
+            }
+            if res.output[res.output.len() - 1u64] != 10u8 {
+                println("")
+            }
+        }
+        if log_s != "" {
+            eprintln("[guest log] ${log_s}")
+        }
+        eprintln("[petard] status=${status_lbl} boot=${fmt_us(boot_ns)} run=${fmt_us(res.elapsed_ns)} hypercalls=${res.hypercalls} ram=${mapped_bytes / 1024u64}KB")
+    }
+
+    if ok { 0i32 } else { 1i32 }
+}
+
+priv fn cmd_daemon(args: [str]) -> i32 needs {
+    hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} {
+    let bind = "127.0.0.1"
+    let port: u16 = 8477u16
+    let image_path = ""
+    let pol = policy.SandboxPolicy.default_strict()
+    let secrets = Vec.new<petard.SecretHeader>()
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--image" && i + 1u64 < args.len() {
+            image_path = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--bind" && i + 1u64 < args.len() {
+            bind = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) {
+                if v > 0u64 && v <= 65535u64 { port = v.to_u16() }
+            }
+            i = i + 2u64
+        } else if a == "--timeout-ms" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { pol.timeout_ms = v }
+            i = i + 2u64
+        } else if a == "--allow-clock" {
+            pol.allow_clock = true
+            i = i + 1u64
+        } else if a == "--allow-random" {
+            pol.allow_random = true
+            i = i + 1u64
+        } else if a == "--allow-kv" {
+            pol.allow_kv = true
+            i = i + 1u64
+        } else if a == "--allow-http-host" && i + 1u64 < args.len() {
+            pol.allow_http = true
+            pol.allowed_http_hosts.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--secret" && i + 1u64 < args.len() {
+            if parse_secret_kv(args[i + 1u64]) is .Some(sec) {
+                secrets.push(move sec)
+            }
+            i = i + 2u64
+        } else {
+            eprintln("ERROR: unknown flag '${a}'")
+            return 2i32
+        }
+    }
+
+    if image_path == "" {
+        eprintln("Usage: petard daemon --image <guest.bin> [--bind 127.0.0.1] [--port 8477]")
+        return 2i32
+    }
+
+    let config = daemon.Config {
+        bind: bind.clone()
+        port: port
+        image_path: image_path.clone()
+        pol: move pol
+        secrets: move secrets
+    }
+    daemon.serve(move config)
+}
+
+priv fn cmd_bench(args: [str]) -> i32 needs {
+    hv.Sys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns
+} {
+    if args.len() < 2u64 {
+        eprintln("Usage: petard bench <image> [--iters N] [--cold-iters N] [--input STR]")
+        return 2i32
+    }
+    let path = args[1u64]
+    let warm_iters: u64 = 1000u64
+    let cold_iters: u64 = 50u64
+    let input_str = "hello petard"
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--iters" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { warm_iters = v }
+            i = i + 2u64
+        } else if a == "--cold-iters" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { cold_iters = v }
+            i = i + 2u64
+        } else if a == "--input" && i + 1u64 < args.len() {
+            input_str = args[i + 1u64]
+            i = i + 2u64
+        } else {
+            eprintln("ERROR: unknown flag '${a}'")
+            return 2i32
+        }
+    }
+
+    let img = try {
+        std.sys.Fs.read_regular_bounded(path, 32u64 * 1024u64 * 1024u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprintln("ERROR: cannot read image '${path}'")
+            return 1i32
+        }
+    }
+
+    let input_bytes = std.bytes.of_str(input_str)
+    println("Petard hardware microVM benchmark: ${path}")
+    println("  arch=${abi.arch_name(hv.host_arch())} page_size=${hv.host_page_size()}B")
+
+    if cold_iters > 0u64 {
+        let cold_samples = Vec.with_capacity<u64>(cold_iters)
+        let cold_t0 = std.sys.Clock.now()
+        for _ in 0u64..cold_iters {
+            let t0 = std.sys.Clock.now()
+            let sb = try {
+                petard.Sandbox.load(img.view_of(), move policy.SandboxPolicy.default_strict())?
+            } catch {
+                petard.SandboxError { detail } => {
+                    eprintln("ERROR during cold bench load: ${detail}")
+                    return 1i32
+                }
+            }
+            let res = try {
+                sb.run(input_bytes)?
+            } catch {
+                petard.SandboxError { detail } => {
+                    petard.Sandbox.close(move sb)
+                    eprintln("ERROR during cold bench run: ${detail}")
+                    return 1i32
+                }
+            }
+            petard.Sandbox.close(move sb)
+            let dt = std.sys.Clock.now() - t0
+            if !res.status.is_ok() {
+                eprintln("ERROR: guest failed during cold bench: ${res.status.label()}")
+                return 1i32
+            }
+            cold_samples.push(dt)
+        }
+        let cold_total = std.sys.Clock.now() - cold_t0
+        sort_u64(mut cold_samples)
+        let p50 = cold_samples[cold_iters / 2u64]
+        let p95 = cold_samples[(cold_iters * 95u64) / 100u64]
+        let p99 = cold_samples[(cold_iters * 99u64) / 100u64]
+        let rate = if cold_total > 0u64 { (cold_iters * 1_000_000_000u64) / cold_total } else { 0u64 }
+        println("  COLD (${cold_iters} full VM create+run+destroy):")
+        println("    min=${fmt_us(cold_samples[0u64])}  p50=${fmt_us(p50)}  p95=${fmt_us(p95)}  p99=${fmt_us(p99)}  max=${fmt_us(cold_samples[cold_iters - 1u64])}  (${rate} VMs/sec)")
+    }
+
+    if warm_iters > 0u64 {
+        let sb = try {
+            petard.Sandbox.load(img.view_of(), move policy.SandboxPolicy.default_strict())?
+        } catch {
+            petard.SandboxError { detail } => {
+                eprintln("ERROR during warm bench load: ${detail}")
+                return 1i32
+            }
+        }
+        let snap = try {
+            sb.snapshot()?
+        } catch {
+            petard.SandboxError { detail } => {
+                petard.Sandbox.close(move sb)
+                eprintln("ERROR during snapshot: ${detail}")
+                return 1i32
+            }
+        }
+        let snap_kb = snap.size_bytes() / 1024u64
+        let mapped_kb = sb.plan.total_mapped_bytes / 1024u64
+
+        for _ in 0u64..5u64 {
+            let _ = try {
+                sb.restore(snap)?
+                let _ = sb.run(input_bytes)?
+                true
+            } catch {
+                petard.SandboxError { .. } => false
+            }
+        }
+
+        let warm_samples = Vec.with_capacity<u64>(warm_iters)
+        let warm_t0 = std.sys.Clock.now()
+        for _ in 0u64..warm_iters {
+            let t0 = std.sys.Clock.now()
+            let ok_run = try {
+                sb.restore(snap)?
+                let res = sb.run(input_bytes)?
+                res.status.is_ok()
+            } catch {
+                petard.SandboxError { detail } => {
+                    petard.Sandbox.close(move sb)
+                    eprintln("ERROR during warm bench: ${detail}")
+                    return 1i32
+                }
+            }
+            let dt = std.sys.Clock.now() - t0
+            if !ok_run {
+                petard.Sandbox.close(move sb)
+                eprintln("ERROR: guest returned non-zero during warm bench")
+                return 1i32
+            }
+            warm_samples.push(dt)
+        }
+        let warm_total = std.sys.Clock.now() - warm_t0
+        petard.Sandbox.close(move sb)
+
+        sort_u64(mut warm_samples)
+        let p50 = warm_samples[warm_iters / 2u64]
+        let p95 = warm_samples[(warm_iters * 95u64) / 100u64]
+        let p99 = warm_samples[(warm_iters * 99u64) / 100u64]
+        let rate = if warm_total > 0u64 { (warm_iters * 1_000_000_000u64) / warm_total } else { 0u64 }
+        println("  WARM SNAPSHOT (${warm_iters}x restore+run, mapped=${mapped_kb}KB, writable_snap=${snap_kb}KB):")
+        println("    min=${fmt_us(warm_samples[0u64])}  p50=${fmt_us(p50)}  p95=${fmt_us(p95)}  p99=${fmt_us(p99)}  max=${fmt_us(warm_samples[warm_iters - 1u64])}  (${rate} runs/sec)")
+    }
+
+    0i32
+}
+
+priv fn cmd_runtime_shortcut(kind: str, default_guest: str, args: [str]) -> i32 needs {
+    hv.Sys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns
+} {
+    if args.len() < 2u64 {
+        eprintln("Usage: petard ${kind} <file | -e CODE> [--guest PATH] [--timeout-ms N] [--allow-clock] [--allow-kv] [--json]")
+        return 2i32
+    }
+    let guest_path = default_guest
+    let run_args = Vec.new<str>()
+    run_args.push("run")
+    run_args.push("") // placeholder for guest_path
+    let i: u64 = 1u64
+    let got_target = false
+    while i < args.len() {
+        let a = args[i]
+        if a == "--guest" && i + 1u64 < args.len() {
+            guest_path = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "-e" && i + 1u64 < args.len() {
+            run_args.push("--input")
+            run_args.push(args[i + 1u64].clone())
+            got_target = true
+            i = i + 2u64
+        } else if !got_target && (a.len() == 0u64 || a.byte(0u64) != 45u8) {
+            run_args.push("--input-file")
+            run_args.push(a.clone())
+            got_target = true
+            i = i + 1u64
+        } else {
+            run_args.push(a.clone())
+            i = i + 1u64
+        }
+    }
+    run_args[1u64] = guest_path.clone()
+    cmd_run(run_args)
+}
+
+pub fn main() {
+    provide { std.sys.Host, hv.Sys } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        let code: i32 = if args.len() == 0u64 {
+            print_usage()
+            0i32
+        } else {
+            let cmd = args[0u64]
+            if cmd == "check-hv" {
+                cmd_check_hv()
+            } else if cmd == "inspect" {
+                if args.len() < 2u64 {
+                    eprintln("Usage: petard inspect <image>")
+                    2i32
+                } else {
+                    cmd_inspect(args[1u64])
+                }
+            } else if cmd == "run" {
+                cmd_run(args)
+            } else if cmd == "lua" {
+                cmd_runtime_shortcut("lua", "target/guests/lua_guest.bin", args)
+            } else if cmd == "wasm" {
+                cmd_runtime_shortcut("wasm", "target/guests/wasm_guest.bin", args)
+            } else if cmd == "bench" {
+                cmd_bench(args)
+            } else if cmd == "daemon" {
+                cmd_daemon(args)
+            } else if cmd == "top" || cmd == "--tui" {
+                cmd_tui(args)
+            } else if cmd == "-h" || cmd == "--help" || cmd == "help" {
+                print_usage()
+                0i32
+            } else {
+                eprintln("Unknown command: ${cmd}")
+                print_usage()
+                2i32
+            }
+        }
+        if code != 0i32 {
+            std.sys.Process.exit(code.to_u8())
+        }
+    }
+}

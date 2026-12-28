@@ -1,0 +1,874 @@
+/// High-level embeddable Blood hardware microVM sandbox runtime.
+///
+/// Orchestrates W^X memory mapping, BootInfo setup, hypercall dispatch,
+/// capability enforcement (clock, CSPRNG, KV store, allowlisted HTTP egress
+/// with host-side secret injection), wall-clock timeout accounting, and
+/// sub-millisecond RAM+vCPU snapshot restore.
+namespace petard
+
+@derive(Show)
+pub struct SandboxError {
+    pub detail: str
+}
+
+@derive(Show)
+pub enum ExitStatus {
+    Ok { code: u64 }
+    GuestAbort { code: u64, msg: str }
+    Timeout
+    HypercallLimitExceeded
+    OutputLimitExceeded
+    MemoryFault { kind: str, pc: u64, fault_addr: u64, syndrome: u64 }
+    Halt { pc: u64 }
+    IllegalInsn { pc: u64 }
+    UnauthorizedHostCall { fn_id: u64 }
+    InvalidHypercall { op: u64 }
+    InvalidGuestPointer { op: u64, gpa: u64, len: u64 }
+    UnknownExit { kind: u32, pc: u64, syndrome: u64 }
+}
+
+pub struct RunResult {
+    pub status: ExitStatus
+    pub output: Vec<u8>
+    pub logs: Vec<u8>
+    pub hypercalls: u64
+    pub elapsed_ns: u64
+}
+
+pub struct SecretHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Host-side state for capability-gated guest RPCs (KV store & secret-injected HTTP egress).
+pub struct HostBridge {
+    pub kv: Map<str, Vec<u8>>
+    pub secrets: Vec<SecretHeader>
+    pub kv_ops: u64
+    pub http_calls: u64
+    pub http_denied: u64
+}
+
+pub fn HostBridge.empty() -> HostBridge {
+    HostBridge {
+        kv: Map.new<str, Vec<u8>>()
+        secrets: Vec.new<SecretHeader>()
+        kv_ops: 0u64
+        http_calls: 0u64
+        http_denied: 0u64
+    }
+}
+
+pub fn ExitStatus.is_ok(s: ExitStatus) -> bool {
+    match s {
+        .Ok { code } => code == 0u64
+        _ => false
+    }
+}
+
+pub fn ExitStatus.label(s: ExitStatus) -> str {
+    match s {
+        .Ok { code } => "ok(code=${code})"
+        .GuestAbort { code, msg } => "guest_abort(code=${code}, msg=${msg})"
+        .Timeout => "timeout"
+        .HypercallLimitExceeded => "hypercall_limit_exceeded"
+        .OutputLimitExceeded => "output_limit_exceeded"
+        .MemoryFault { kind, pc, fault_addr, .. } => "memory_fault(${kind}, pc=${abi.hex_u64(pc)}, addr=${abi.hex_u64(fault_addr)})"
+        .Halt { pc } => "halt(pc=${abi.hex_u64(pc)})"
+        .IllegalInsn { pc } => "illegal_insn(pc=${abi.hex_u64(pc)})"
+        .UnauthorizedHostCall { fn_id } => "unauthorized_host_call(fn=${fn_id})"
+        .InvalidHypercall { op } => "invalid_hypercall(op=${op})"
+        .InvalidGuestPointer { op, gpa, len } => "invalid_guest_pointer(op=${op}, gpa=${abi.hex_u64(gpa)}, len=${len})"
+        .UnknownExit { kind, pc, .. } => "unknown_exit(kind=${kind}, pc=${abi.hex_u64(pc)})"
+    }
+}
+
+/// Owned hardware-isolated nano-VM sandbox instance (must be closed via `Sandbox.close(move sb)`).
+pub linear struct Sandbox {
+    priv vm: hv.Vm
+    pub plan: loader.MemoryPlan
+    pub pol: policy.SandboxPolicy
+}
+
+priv fn check_guest_range(plan: loader.MemoryPlan, gpa: u64, len: u64, need_write: bool) -> bool {
+    if len == 0u64 { return true }
+    if gpa > 18_446_744_073_709_551_615u64 - len { return false }
+    let end = gpa + len
+    for i in 0u64..plan.regions.len() {
+        let r = plan.regions[i]
+        let r_end = r.gpa + r.size
+        if gpa >= r.gpa && end <= r_end {
+            if need_write {
+                return (r.perms & abi.MEM_WRITE) != 0u32
+            }
+            return (r.perms & abi.MEM_READ) != 0u32
+        }
+    }
+    false
+}
+
+priv fn write_boot_info(vm: hv.Vm, plan: loader.MemoryPlan, input_len: u64) needs { hv.Sys } fails { SandboxError } {
+    let info = abi.BootInfo {
+        magic: abi.BOOT_INFO_MAGIC
+        abi_version: abi.ABI_VERSION.to_u64()
+        heap_start: plan.heap_start
+        heap_size: plan.heap_size
+        stack_bottom: plan.stack_bottom
+        stack_top: plan.stack_top
+        input_len: input_len
+        flags: 0u64
+    }
+    let encoded = info.encode()
+    try {
+        vm.mem_write(abi.BOOT_INFO_GPA, encoded.view_of())?
+    } catch {
+        hv.Error { detail, .. } => fail SandboxError { detail: "failed to write BootInfo: ${detail}" }
+    }
+}
+
+/// Load a guest image (ELF64, Mach-O 64-bit, or Raw flat binary) into a fresh hardware VM
+/// enforcing strict hardware W^X and guard pages.
+pub fn Sandbox.load(image: [u8], move pol: policy.SandboxPolicy) -> Sandbox needs { hv.Sys } fails { SandboxError } {
+    let host_arch = hv.host_arch()
+    let opts = loader.LoadOptions {
+        heap_size: pol.heap_size
+        stack_size: pol.stack_size
+        max_memory_bytes: pol.max_memory_bytes
+        raw_arch: host_arch
+    }
+    let plan = try {
+        loader.load_image(image, opts)?
+    } catch {
+        loader.LoadError { detail } => fail SandboxError { detail: "image load error: ${detail}" }
+    }
+    if plan.arch != host_arch {
+        fail SandboxError {
+            detail: "guest arch (${abi.arch_name(plan.arch)}) does not match host hypervisor arch (${abi.arch_name(host_arch)})"
+        }
+    }
+
+    let vm = try {
+        hv.Vm.create()?
+    } catch {
+        hv.Error { detail, .. } => fail SandboxError { detail: detail }
+    }
+
+    let setup_err: Option<str> = .None
+    for i in 0u64..plan.regions.len() {
+        let r = plan.regions[i]
+        let map_res = try {
+            vm.map_region(r.gpa, r.size, r.perms)?
+            if r.data.len() > 0u64 {
+                vm.mem_write(r.gpa + r.data_offset, r.data)?
+            }
+            ""
+        } catch {
+            hv.Error { detail, .. } => detail
+        }
+        if map_res != "" {
+            setup_err = .Some(map_res)
+            break
+        }
+    }
+
+    if setup_err is .Some(msg) {
+        hv.Vm.close(move vm)
+        fail SandboxError { detail: "VM memory setup failed: ${msg}" }
+    }
+
+    let init_err = try {
+        write_boot_info(vm, plan, 0u64)?
+        vm.reset_vcpu(plan.entry_pc, plan.stack_top, abi.BOOT_INFO_GPA)?
+        ""
+    } catch {
+        SandboxError { detail } => detail
+        hv.Error { detail, .. } => detail
+    }
+    if init_err != "" {
+        hv.Vm.close(move vm)
+        fail SandboxError { detail: init_err }
+    }
+
+    Sandbox {
+        vm: move vm
+        plan: move plan
+        pol: move pol
+    }
+}
+
+pub fn Sandbox.close(move sb: Sandbox) needs { hv.Sys } {
+    let Sandbox { vm, .. } = move sb
+    hv.Vm.close(move vm)
+}
+
+/// Capture an in-memory vCPU + writable guest RAM snapshot for sub-millisecond warm resets.
+pub fn Sandbox.snapshot(sb: Sandbox) -> snapshot.VmSnapshot needs { hv.Sys } fails { SandboxError } {
+    let vcpu = try {
+        sb.vm.save_vcpu()?
+    } catch {
+        hv.Error { detail, .. } => fail SandboxError { detail: detail }
+    }
+    let ram = try {
+        sb.vm.snapshot_ram_save()?
+    } catch {
+        hv.Error { detail, .. } => fail SandboxError { detail: detail }
+    }
+    snapshot.VmSnapshot {
+        vcpu: vcpu
+        writable_ram: ram
+        entry_pc: sb.plan.entry_pc
+        heap_start: sb.plan.heap_start
+        heap_size: sb.plan.heap_size
+        stack_bottom: sb.plan.stack_bottom
+        stack_top: sb.plan.stack_top
+        total_mapped_bytes: sb.plan.total_mapped_bytes
+    }
+}
+
+/// Restore writable RAM and vCPU register state from a previously captured snapshot.
+pub fn Sandbox.restore(sb: Sandbox, snap: snapshot.VmSnapshot) needs { hv.Sys } fails { SandboxError } {
+    try {
+        sb.vm.snapshot_ram_restore(snap.writable_ram)?
+        sb.vm.restore_vcpu(snap.vcpu)?
+    } catch {
+        hv.Error { detail, .. } => fail SandboxError { detail: "snapshot restore failed: ${detail}" }
+    }
+}
+
+priv fn u64_to_le_bytes(v: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64)
+    for i in 0u64..8u64 {
+        out.push(((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0u64..data.len() { b.push_byte(data[i]) }
+    try { b.to_str()? } catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn contains_crlf(data: [u8]) -> bool {
+    for i in 0u64..data.len() {
+        let c = data[i]
+        if c == 13u8 || c == 10u8 || c == 0u8 { return true }
+    }
+    false
+}
+
+priv fn parse_u16_digits(data: [u8]) -> Option<u16> {
+    if data.len() == 0u64 || data.len() > 5u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..data.len() {
+        let c = data[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    if acc == 0u64 || acc > 65535u64 { return .None }
+    .Some(acc.to_u16())
+}
+
+/// Policy-enforced host-side HTTP/1.1 fetch with secret header injection.
+/// Guest request format: "<METHOD> http://<host>[:<port>][/<path>]\n<body>"
+/// Returns response bytes: "<HTTP_STATUS>\n<response_body>" or "ERR <reason>" on deny/failure.
+priv fn do_host_http_fetch(
+    pol: policy.SandboxPolicy
+    mut bridge: HostBridge
+    req: [u8]
+    max_resp: u64
+) -> Vec<u8> needs { std.sys.Net, std.sys.Dns } {
+    // Split first line and optional body
+    let nl: u64 = req.len()
+    for i in 0u64..req.len() {
+        if req[i] == 10u8 { nl = i; break }
+    }
+    let line = req[0u64..nl]
+    let body = if nl + 1u64 < req.len() { req[(nl + 1u64)..req.len()] } else { req[0u64..0u64] }
+
+    // Find space separating METHOD and URL
+    let sp: u64 = line.len()
+    for i in 0u64..line.len() {
+        if line[i] == 32u8 { sp = i; break }
+    }
+    if sp == 0u64 || sp + 1u64 >= line.len() {
+        return std.bytes.of_str("ERR bad_request_line")
+    }
+    let method = bytes_to_str(line[0u64..sp])
+    if method != "GET" && method != "POST" && method != "PUT" && method != "DELETE" {
+        return std.bytes.of_str("ERR unsupported_method")
+    }
+
+    let url = line[(sp + 1u64)..line.len()]
+    if contains_crlf(url) {
+        return std.bytes.of_str("ERR invalid_url_chars")
+    }
+    // Require http:// prefix (7 bytes); explicitly reject https:// (use trusted TLS proxy)
+    let url_s = bytes_to_str(url)
+    if url.len() < 8u64 {
+        return std.bytes.of_str("ERR invalid_url")
+    }
+    let prefix = bytes_to_str(url[0u64..7u64])
+    if prefix != "http://" {
+        if url.len() >= 8u64 && bytes_to_str(url[0u64..8u64]) == "https://" {
+            return std.bytes.of_str("ERR https_requires_tls_proxy")
+        }
+        return std.bytes.of_str("ERR unsupported_scheme")
+    }
+
+    let rest = url[7u64..url.len()]
+    // Reject '@' userinfo injection in authority
+    let slash: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        if rest[i] == 47u8 { slash = i; break }
+        if rest[i] == 64u8 { return std.bytes.of_str("ERR userinfo_disallowed") }
+    }
+    let authority = rest[0u64..slash]
+    let path_str = if slash < rest.len() { bytes_to_str(rest[slash..rest.len()]) } else { "/" }
+    if authority.len() == 0u64 {
+        return std.bytes.of_str("ERR empty_host")
+    }
+
+    // Parse host[:port]
+    let colon: u64 = authority.len()
+    for i in 0u64..authority.len() {
+        if authority[i] == 58u8 { colon = i; break }
+    }
+    let host_str = bytes_to_str(authority[0u64..colon])
+    let port: u16 = if colon < authority.len() {
+        if parse_u16_digits(authority[(colon + 1u64)..authority.len()]) is .Some(p) {
+            p
+        } else {
+            return std.bytes.of_str("ERR invalid_port")
+        }
+    } else {
+        80u16
+    }
+
+    // Enforce strict domain/host allowlist BEFORE touching network or DNS!
+    if !pol.is_http_host_allowed(host_str) && !pol.is_http_host_allowed("${host_str}:${port}") {
+        bridge.http_denied = bridge.http_denied + 1u64
+        return std.bytes.of_str("ERR host_denied:${host_str}")
+    }
+
+    // Resolve address
+    let addr_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host_str, port)?)
+    } catch {
+        std.Malformed { .. } => {
+            try {
+                let ips = std.sys.Dns.resolve(host_str)?
+                if ips.len() > 0u64 {
+                    try { .Some(std.sys.SocketAddr.parse_ip(ips[0u64], port)?) } catch { std.Malformed { .. } => .None }
+                } else {
+                    .None
+                }
+            } catch {
+                std.sys.DnsError.InvalidHost { .. } => .None
+                std.sys.DnsError.NotFound { .. } => .None
+                std.sys.DnsError.TemporaryFailure { .. } => .None
+                std.sys.DnsError.ServerFailure { .. } => .None
+                std.sys.DnsError.OutOfMemory { .. } => .None
+                std.sys.DnsError.Platform { .. } => .None
+            }
+        }
+    }
+    let addr = match addr_opt {
+        .Some(a) => a
+        .None => return std.bytes.of_str("ERR dns_failed:${url_s}")
+    }
+
+    // Connect with 2-second timeout
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { .. } => return std.bytes.of_str("ERR connect_failed")
+    }
+
+    // Build HTTP/1.1 request + inject host-side secret headers (guest never sees secret values!)
+    let req_buf = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    let head = "${method} ${path_str} HTTP/1.1\r\nHost: ${host_str}:${port}\r\nUser-Agent: petard/${abi.PETARD_VERSION}\r\nConnection: close\r\n"
+    req_buf.push_bytes(std.bytes.of_str(head))
+    if body.len() > 0u64 {
+        req_buf.push_bytes(std.bytes.of_str("Content-Length: ${body.len()}\r\n"))
+    }
+    for i in 0u64..bridge.secrets.len() {
+        let sec = bridge.secrets[i]
+        req_buf.push_bytes(std.bytes.of_str("${sec.name}: ${sec.value}\r\n"))
+    }
+    req_buf.push_bytes(std.bytes.of_str("\r\n"))
+    if body.len() > 0u64 {
+        req_buf.push_bytes(body)
+    }
+
+    let send_ok = try {
+        std.sys.Net.send(fd, req_buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !send_ok {
+        let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        return std.bytes.of_str("ERR send_failed")
+    }
+
+    // Read bounded response
+    let cap = if max_resp > 65536u64 { 65536u64 } else { max_resp }
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
+    while raw.len() < cap {
+        let rem = cap - raw.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut raw, rem)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+    }
+    let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+
+    bridge.http_calls = bridge.http_calls + 1u64
+    let v = raw.view_of()
+    // Parse status code from "HTTP/1.x NNN ..." and body after "\r\n\r\n"
+    let status_s = "200"
+    if v.len() >= 12u64 {
+        status_s = bytes_to_str(v[9u64..12u64])
+    }
+    let body_start: u64 = v.len()
+    if v.len() >= 4u64 {
+        for i in 0u64..(v.len() - 3u64) {
+            if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 {
+                body_start = i + 4u64
+                break
+            }
+        }
+    }
+    let out = Vec.with_capacity<u8>(4u64 + (v.len() - body_start))
+    let sb_bytes = std.bytes.of_str("${status_s}\n")
+    for i in 0u64..sb_bytes.len() { out.push(sb_bytes[i]) }
+    for i in body_start..v.len() { out.push(v[i]) }
+    out
+}
+
+/// Convenience wrapper running without a persistent host bridge (empty KV, no secrets).
+pub fn Sandbox.run(sb: Sandbox, input: [u8]) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
+    let bridge = HostBridge.empty()
+    sb.run_with_bridge(input, mut bridge)?
+}
+
+/// Execute the guest from its current vCPU state with the given input payload and host bridge,
+/// enforcing hard wall-clock timeout, hypercall budget, output byte cap, and capability policy.
+pub fn Sandbox.run_with_bridge(
+    sb: Sandbox
+    input: [u8]
+    mut bridge: HostBridge
+) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
+    write_boot_info(sb.vm, sb.plan, input.len())?
+
+    let output = Vec.new<u8>()
+    let logs = Vec.new<u8>()
+    let hypercalls: u64 = 0u64
+
+    let t0 = std.sys.Clock.now()
+    let timeout_ns = sb.pol.timeout_ms * 1_000_000u64
+
+    while true {
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= t0 { now - t0 } else { 0u64 }
+        let rem_ns: u64 = if timeout_ns > 0u64 {
+            if elapsed >= timeout_ns {
+                return RunResult {
+                    status: .Timeout
+                    output: output
+                    logs: logs
+                    hypercalls: hypercalls
+                    elapsed_ns: elapsed
+                }
+            }
+            timeout_ns - elapsed
+        } else {
+            0u64
+        }
+
+        let ex = try {
+            sb.vm.run(rem_ns)?
+        } catch {
+            hv.Error { detail, .. } => fail SandboxError { detail: detail }
+        }
+
+        let now2 = std.sys.Clock.now()
+        let elapsed2 = if now2 >= t0 { now2 - t0 } else { 0u64 }
+        let kind = abi.exit_kind_from_code(ex.kind)
+
+        match kind {
+            .Timeout => {
+                return RunResult {
+                    status: .Timeout
+                    output: output
+                    logs: logs
+                    hypercalls: hypercalls
+                    elapsed_ns: elapsed2
+                }
+            }
+            .DataAbort => {
+                return RunResult {
+                    status: .MemoryFault {
+                        kind: "data_abort"
+                        pc: ex.pc
+                        fault_addr: ex.fault_addr
+                        syndrome: ex.syndrome
+                    }
+                    output: output
+                    logs: logs
+                    hypercalls: hypercalls
+                    elapsed_ns: elapsed2
+                }
+            }
+            .InsnAbort => {
+                return RunResult {
+                    status: .MemoryFault {
+                        kind: "insn_abort"
+                        pc: ex.pc
+                        fault_addr: ex.fault_addr
+                        syndrome: ex.syndrome
+                    }
+                    output: output
+                    logs: logs
+                    hypercalls: hypercalls
+                    elapsed_ns: elapsed2
+                }
+            }
+            .Halt => {
+                return RunResult {
+                    status: .Halt { pc: ex.pc }
+                    output: output
+                    logs: logs
+                    hypercalls: hypercalls
+                    elapsed_ns: elapsed2
+                }
+            }
+            .IllegalInsn => {
+                return RunResult {
+                    status: .IllegalInsn { pc: ex.pc }
+                    output: output
+                    logs: logs
+                    hypercalls: hypercalls
+                    elapsed_ns: elapsed2
+                }
+            }
+            .Hypercall => {
+                hypercalls = hypercalls + 1u64
+                if hypercalls > sb.pol.max_hypercalls {
+                    return RunResult {
+                        status: .HypercallLimitExceeded
+                        output: output
+                        logs: logs
+                        hypercalls: hypercalls
+                        elapsed_ns: elapsed2
+                    }
+                }
+
+                let op = ex.a0
+                if op == abi.HC_EXIT {
+                    return RunResult {
+                        status: .Ok { code: ex.a1 }
+                        output: output
+                        logs: logs
+                        hypercalls: hypercalls
+                        elapsed_ns: elapsed2
+                    }
+                } else if op == abi.HC_INPUT_LEN {
+                    try {
+                        sb.vm.set_ret(input.len(), 0u64)?
+                    } catch {
+                        hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                    }
+                } else if op == abi.HC_READ_IN {
+                    let dst_gpa = ex.a1
+                    let dst_len = ex.a2
+                    let in_off = ex.a3
+                    if !check_guest_range(sb.plan, dst_gpa, dst_len, true) {
+                        return RunResult {
+                            status: .InvalidGuestPointer { op: op, gpa: dst_gpa, len: dst_len }
+                            output: output
+                            logs: logs
+                            hypercalls: hypercalls
+                            elapsed_ns: elapsed2
+                        }
+                    }
+                    let n: u64 = if in_off >= input.len() {
+                        0u64
+                    } else {
+                        let avail = input.len() - in_off
+                        if dst_len < avail { dst_len } else { avail }
+                    }
+                    if n > 0u64 {
+                        try {
+                            sb.vm.mem_write(dst_gpa, input[in_off..(in_off + n)])?
+                        } catch {
+                            hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                        }
+                    }
+                    try {
+                        sb.vm.set_ret(n, 0u64)?
+                    } catch {
+                        hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                    }
+                } else if op == abi.HC_WRITE_OUT {
+                    let src_gpa = ex.a1
+                    let len = ex.a2
+                    if len > sb.pol.max_output_bytes || output.len() > sb.pol.max_output_bytes - len {
+                        return RunResult {
+                            status: .OutputLimitExceeded
+                            output: output
+                            logs: logs
+                            hypercalls: hypercalls
+                            elapsed_ns: elapsed2
+                        }
+                    }
+                    if !check_guest_range(sb.plan, src_gpa, len, false) {
+                        return RunResult {
+                            status: .InvalidGuestPointer { op: op, gpa: src_gpa, len: len }
+                            output: output
+                            logs: logs
+                            hypercalls: hypercalls
+                            elapsed_ns: elapsed2
+                        }
+                    }
+                    if len > 0u64 {
+                        let tmp = Vec.with_capacity<u8>(len)
+                        for _ in 0u64..len { tmp.push(0u8) }
+                        try {
+                            sb.vm.mem_read(src_gpa, mut tmp[0u64..len])?
+                        } catch {
+                            hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                        }
+                        for i in 0u64..len {
+                            output.push(tmp[i])
+                        }
+                    }
+                    try {
+                        sb.vm.set_ret(len, 0u64)?
+                    } catch {
+                        hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                    }
+                } else if op == abi.HC_LOG {
+                    let src_gpa = ex.a1
+                    let len = ex.a2
+                    if !check_guest_range(sb.plan, src_gpa, len, false) {
+                        return RunResult {
+                            status: .InvalidGuestPointer { op: op, gpa: src_gpa, len: len }
+                            output: output
+                            logs: logs
+                            hypercalls: hypercalls
+                            elapsed_ns: elapsed2
+                        }
+                    }
+                    let rem_log = if sb.pol.max_log_bytes > logs.len() { sb.pol.max_log_bytes - logs.len() } else { 0u64 }
+                    let n = if len < rem_log { len } else { rem_log }
+                    if n > 0u64 {
+                        let tmp = Vec.with_capacity<u8>(n)
+                        for _ in 0u64..n { tmp.push(0u8) }
+                        try {
+                            sb.vm.mem_read(src_gpa, mut tmp[0u64..n])?
+                        } catch {
+                            hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                        }
+                        for i in 0u64..n {
+                            logs.push(tmp[i])
+                        }
+                    }
+                    try {
+                        sb.vm.set_ret(n, 0u64)?
+                    } catch {
+                        hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                    }
+                } else if op == abi.HC_ABORT {
+                    let code = ex.a1
+                    let msg_gpa = ex.a2
+                    let raw_len = ex.a3
+                    let msg_len = if raw_len > 256u64 { 256u64 } else { raw_len }
+                    let msg = if msg_len > 0u64 && check_guest_range(sb.plan, msg_gpa, msg_len, false) {
+                        let tmp = Vec.with_capacity<u8>(msg_len)
+                        for _ in 0u64..msg_len { tmp.push(0u8) }
+                        let ok_read = try {
+                            sb.vm.mem_read(msg_gpa, mut tmp[0u64..msg_len])?
+                            true
+                        } catch {
+                            hv.Error { .. } => false
+                        }
+                        if ok_read {
+                            bytes_to_str(tmp)
+                        } else {
+                            ""
+                        }
+                    } else {
+                        ""
+                    }
+                    return RunResult {
+                        status: .GuestAbort { code: code, msg: msg }
+                        output: output
+                        logs: logs
+                        hypercalls: hypercalls
+                        elapsed_ns: elapsed2
+                    }
+                } else if op == abi.HC_HOST_CALL {
+                    let fn_id = ex.a1
+                    let req_gpa = ex.a2
+                    let req_len = ex.a3
+                    let resp_gpa = ex.a4
+                    let resp_cap = ex.a5
+
+                    if !sb.pol.is_host_fn_allowed(fn_id) {
+                        return RunResult {
+                            status: .UnauthorizedHostCall { fn_id: fn_id }
+                            output: output
+                            logs: logs
+                            hypercalls: hypercalls
+                            elapsed_ns: elapsed2
+                        }
+                    }
+                    if req_len > 65536u64 || (req_len > 0u64 && !check_guest_range(sb.plan, req_gpa, req_len, false)) {
+                        return RunResult {
+                            status: .InvalidGuestPointer { op: op, gpa: req_gpa, len: req_len }
+                            output: output
+                            logs: logs
+                            hypercalls: hypercalls
+                            elapsed_ns: elapsed2
+                        }
+                    }
+                    if resp_cap > 0u64 && !check_guest_range(sb.plan, resp_gpa, resp_cap, true) {
+                        return RunResult {
+                            status: .InvalidGuestPointer { op: op, gpa: resp_gpa, len: resp_cap }
+                            output: output
+                            logs: logs
+                            hypercalls: hypercalls
+                            elapsed_ns: elapsed2
+                        }
+                    }
+
+                    if fn_id == abi.HOST_FN_CLOCK_NS {
+                        let ts = std.sys.Clock.now()
+                        if resp_cap >= 8u64 {
+                            let le = u64_to_le_bytes(ts)
+                            try {
+                                sb.vm.mem_write(resp_gpa, le)?
+                                sb.vm.set_ret(8u64, ts)?
+                            } catch {
+                                hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                            }
+                        } else {
+                            try {
+                                sb.vm.set_ret(ts, 0u64)?
+                            } catch {
+                                hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                            }
+                        }
+                    } else if fn_id == abi.HOST_FN_RANDOM_BYTES {
+                        let n = if resp_cap > 4096u64 { 4096u64 } else { resp_cap }
+                        if n > 0u64 {
+                            let rnd = try {
+                                std.sys.Random.bytes(n)?
+                            } catch {
+                                std.os.Errno { .. } => fail SandboxError { detail: "host CSPRNG failed" }
+                            }
+                            try {
+                                sb.vm.mem_write(resp_gpa, rnd)?
+                                sb.vm.set_ret(n, 0u64)?
+                            } catch {
+                                hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                            }
+                        } else {
+                            try {
+                                sb.vm.set_ret(0u64, 0u64)?
+                            } catch {
+                                hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                            }
+                        }
+                    } else if fn_id == abi.HOST_FN_KV_SET {
+                        // req = [key_len: u32 LE][key bytes][val bytes]
+                        let req_buf = Vec.with_capacity<u8>(req_len)
+                        for _ in 0u64..req_len { req_buf.push(0u8) }
+                        if req_len > 0u64 {
+                            try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        let ret_code: u64 = if req_len >= 4u64 {
+                            let klen = req_buf[0u64].to_u64() | (req_buf[1u64].to_u64() << 8u64) | (req_buf[2u64].to_u64() << 16u64) | (req_buf[3u64].to_u64() << 24u64)
+                            if 4u64 + klen <= req_len {
+                                let key = bytes_to_str(req_buf[4u64..(4u64 + klen)])
+                                let val = Vec.with_capacity<u8>(req_len - 4u64 - klen)
+                                for i in (4u64 + klen)..req_len { val.push(req_buf[i]) }
+                                bridge.kv.insert(move key, move val)
+                                bridge.kv_ops = bridge.kv_ops + 1u64
+                                0u64
+                            } else { 1u64 }
+                        } else { 1u64 }
+                        try { sb.vm.set_ret(ret_code, 0u64)? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                    } else if fn_id == abi.HOST_FN_KV_GET {
+                        // req = key bytes; writes value to resp_gpa, returns len (or u64::MAX if missing)
+                        let req_buf = Vec.with_capacity<u8>(req_len)
+                        for _ in 0u64..req_len { req_buf.push(0u8) }
+                        if req_len > 0u64 {
+                            try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        let key = bytes_to_str(req_buf)
+                        bridge.kv_ops = bridge.kv_ops + 1u64
+                        let found_len: u64 = if bridge.kv.get_view_str(key) is .Some(val) {
+                            let n = if val.len() < resp_cap { val.len() } else { resp_cap }
+                            if n > 0u64 {
+                                try { sb.vm.mem_write(resp_gpa, val[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                            }
+                            n
+                        } else {
+                            18_446_744_073_709_551_615u64
+                        }
+                        try { sb.vm.set_ret(found_len, 0u64)? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                    } else if fn_id == abi.HOST_FN_HTTP_FETCH {
+                        let req_buf = Vec.with_capacity<u8>(req_len)
+                        for _ in 0u64..req_len { req_buf.push(0u8) }
+                        if req_len > 0u64 {
+                            try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        let resp = do_host_http_fetch(sb.pol, mut bridge, req_buf, resp_cap)
+                        let n = if resp.len() < resp_cap { resp.len() } else { resp_cap }
+                        if n > 0u64 {
+                            try { sb.vm.mem_write(resp_gpa, resp[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        try { sb.vm.set_ret(n, resp.len())? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                    } else {
+                        try {
+                            sb.vm.set_ret(18_446_744_073_709_551_578u64, 0u64)?
+                        } catch {
+                            hv.Error { detail, .. } => fail SandboxError { detail: detail }
+                        }
+                    }
+                } else {
+                    return RunResult {
+                        status: .InvalidHypercall { op: op }
+                        output: output
+                        logs: logs
+                        hypercalls: hypercalls
+                        elapsed_ns: elapsed2
+                    }
+                }
+            }
+            _ => {
+                return RunResult {
+                    status: .UnknownExit { kind: ex.kind, pc: ex.pc, syndrome: ex.syndrome }
+                    output: output
+                    logs: logs
+                    hypercalls: hypercalls
+                    elapsed_ns: elapsed2
+                }
+            }
+        }
+    }
+
+    RunResult {
+        status: .UnknownExit { kind: 0u32, pc: 0u64, syndrome: 0u64 }
+        output: output
+        logs: logs
+        hypercalls: hypercalls
+        elapsed_ns: 0u64
+    }
+}
