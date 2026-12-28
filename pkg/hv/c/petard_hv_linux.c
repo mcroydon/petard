@@ -237,6 +237,12 @@ uint64_t petard_hv_create(int32_t *out_err) {
         petard_hv_destroy((uint64_t)(uintptr_t)vm);
         return 0;
     }
+    /* 3-entry GDT at TRAP_GPA + 0x400 (required when CPU loads CS=0x08 on #PF IDT delivery!) */
+    uint64_t *gdt = (uint64_t *)(vm->trap_host + 0x400);
+    gdt[0] = 0x0000000000000000ULL; /* 0x00: null */
+    gdt[1] = 0x00AF9A000000FFFFULL; /* 0x08: 64-bit kernel code (L=1, P=1, DPL=0) */
+    gdt[2] = 0x00CF92000000FFFFULL; /* 0x10: kernel data (P=1, DPL=0, W=1) */
+
     uint64_t pf_stub_va = PETARD_TRAP_GPA + 0x800ULL;
     uint8_t *idt14 = vm->trap_host + (14u * 16u);
     idt14[0] = (uint8_t)(pf_stub_va & 0xFFu);
@@ -432,6 +438,8 @@ int32_t petard_hv_reset_vcpu(uint64_t handle, uint64_t entry_pc, uint64_t stack_
     /* PE | MP | ET | NE | WP | PG (WP enforces read-only pages even in CPL0!) */
     sregs.cr0 = 0x80010033ULL;
     sregs.efer = (1ULL << 8) | (1ULL << 10) | (1ULL << 11); /* LME | LMA | NXE */
+    sregs.gdt.base = PETARD_TRAP_GPA + 0x400ULL;
+    sregs.gdt.limit = 23u;
     sregs.idt.base = PETARD_TRAP_GPA;
     sregs.idt.limit = 0xFFu; /* Vectors 0..15 incl. #PF (14) */
     struct kvm_segment cs = {
