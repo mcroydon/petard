@@ -49,6 +49,9 @@ pub extern service Sys {
     fn snapshot_ram_size(handle: u64) -> u64 = "petard_hv_snapshot_ram_size"
     fn snapshot_ram_save(handle: u64, mut dst: [u8]) -> i32 = "petard_hv_snapshot_ram_save"
     fn snapshot_ram_restore(handle: u64, src: [u8]) -> i32 = "petard_hv_snapshot_ram_restore"
+    fn spawn_child(argv_nul: [u8]) -> i32 = "petard_hv_spawn_child"
+    fn stop_child(pid: i32) -> i32 = "petard_hv_stop_child"
+    fn unlink_path(path: [u8]) -> i32 = "petard_hv_unlink_path"
 }
 
 /// Owned hardware microVM handle (must be closed via `vm.close()`).
@@ -66,6 +69,27 @@ pub fn host_arch() -> u32 needs { Sys } {
 
 pub fn host_page_size() -> u64 needs { Sys } {
     Sys.page_size()
+}
+
+pub fn spawn_worker_process(argv: [str]) -> i32 needs { Sys } fails { Error } {
+    let packed = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..argv.len() {
+        packed.push_bytes(std.bytes.of_str(argv[i]))
+        packed.push_byte(0u8)
+    }
+    let pid = Sys.spawn_child(packed.view_of())
+    if pid <= 0i32 {
+        fail Error { code: pid, detail: "spawn_child failed: ${pid}" }
+    }
+    pid
+}
+
+pub fn stop_worker_process(pid: i32) needs { Sys } {
+    let _ = Sys.stop_child(pid)
+}
+
+pub fn unlink_socket(path: str) needs { Sys } {
+    let _ = Sys.unlink_path(std.bytes.of_str(path))
 }
 
 pub fn Vm.create() -> Vm needs { Sys } fails { Error } {

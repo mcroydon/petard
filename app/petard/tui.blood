@@ -1,17 +1,25 @@
 /// Live ANSI terminal dashboard (`petard top` / `petard --tui`) polling `/v1/metrics`.
 namespace petard_cli
 
-priv fn fetch_http_get(host: str, port: u16, path: str) -> Option<str> needs { std.sys.Net } {
-    let addr = try {
-        std.sys.SocketAddr.parse_ip(host, port)?
-    } catch {
-        std.Malformed { .. } => return .None
-    }
-    let timeout = std.os.Timespec { sec: 1i64, nsec: 0i64 }
-    let fd = try {
-        std.sys.Net.connect(addr, .Some(timeout))?
-    } catch {
-        std.sys.IoError { .. } => return .None
+priv fn fetch_http_get(host: str, port: u16, unix_path: str, path: str) -> Option<str> needs { std.sys.Net, std.sys.Unix } {
+    let fd = if unix_path != "" {
+        try {
+            std.sys.Unix.connect(unix_path)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+    } else {
+        let addr = try {
+            std.sys.SocketAddr.parse_ip(host, port)?
+        } catch {
+            std.Malformed { .. } => return .None
+        }
+        let timeout = std.os.Timespec { sec: 1i64, nsec: 0i64 }
+        try {
+            std.sys.Net.connect(addr, .Some(timeout))?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
     }
     let req = "GET ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
     let sent = try { std.sys.Net.send(fd, std.bytes.of_str(req))?; true } catch { std.sys.IoError { .. } => false }
@@ -72,9 +80,10 @@ priv fn json_find_val(json: str, key: str) -> str {
     "-"
 }
 
-pub fn cmd_tui(args: [str]) -> i32 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+pub fn cmd_tui(args: [str]) -> i32 needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio } {
     let host = "127.0.0.1"
     let port: u16 = 8477u16
+    let unix_path = ""
     let once = false
 
     let i: u64 = 1u64
@@ -83,6 +92,9 @@ pub fn cmd_tui(args: [str]) -> i32 needs { std.sys.Net, std.sys.Clock, std.sys.S
         if a == "--once" {
             once = true
             i = i + 1u64
+        } else if a == "--unix" && i + 1u64 < args.len() {
+            unix_path = args[i + 1u64]
+            i = i + 2u64
         } else if a == "--host" && i + 1u64 < args.len() {
             host = args[i + 1u64]
             i = i + 2u64
@@ -96,12 +108,14 @@ pub fn cmd_tui(args: [str]) -> i32 needs { std.sys.Net, std.sys.Clock, std.sys.S
         }
     }
 
+    let endpoint = if unix_path != "" { "unix://${unix_path}" } else { "http://${host}:${port}" }
+
     while true {
-        let body_opt = fetch_http_get(host, port, "/v1/metrics")
+        let body_opt = fetch_http_get(host, port, unix_path, "/v1/metrics")
         if !once {
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\x1b[2J\x1b[H"))?; true } catch { std.sys.IoError { .. } => false }
         }
-        println("\x1b[1;31mPETARD\x1b[0m ${abi.PETARD_VERSION} — Hardware Nano-VMM Live Dashboard (http://${host}:${port})")
+        println("\x1b[1;31mPETARD\x1b[0m ${abi.PETARD_VERSION} — Hardware Nano-VMM Live Dashboard (${endpoint})")
         println("==========================================================================")
         match body_opt {
             .Some(json) => {

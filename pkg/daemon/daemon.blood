@@ -65,6 +65,10 @@ pub struct AppSpec {
 pub struct Config {
     pub bind: str
     pub port: u16
+    pub unix_path: str
+    pub workers: u64
+    pub worker_id: u64
+    pub pool_workers: u64
     pub image_path: str
     pub lua_guest_path: str
     pub wasm_guest_path: str
@@ -331,12 +335,14 @@ priv fn render_metrics_json(
     now_ns: u64
     arch_str: str
     kv_kind: str
+    worker_id: u64
+    pool_workers: u64
 ) -> str {
     let uptime_ms = if now_ns >= m.start_ns { (now_ns - m.start_ns) / 1_000_000u64 } else { 0u64 }
     let avg_us = if m.total_runs > 0u64 { m.sum_total_us / m.total_runs } else { 0u64 }
     let primary_img = if apps.len() > 0u64 { apps[0u64].guest_image_path } else { "" }
     let out = std.bytes.Bytes.with_capacity(1024u64)
-    let top = "{\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${arch_str}\",\"image\":\"${json_esc(primary_img)}\",\"apps_count\":${apps.len()},\"kv_backend\":\"${kv_kind}\",\"uptime_ms\":${uptime_ms},\"mapped_kb\":${m.mapped_kb},\"snap_kb\":${m.snap_kb},\"vm_swaps\":${m.vm_swaps},\"total_runs\":${m.total_runs},\"ok_runs\":${m.ok_runs},\"fault_runs\":${m.fault_runs},\"timeout_runs\":${m.timeout_runs},\"denied_runs\":${m.denied_runs},\"total_hypercalls\":${m.total_hypercalls},\"avg_us\":${avg_us},\"last_us\":${m.last_total_us},\"max_us\":${m.max_total_us},\"kv_ops\":${bridge.kv_ops},\"http_calls\":${bridge.http_calls},\"http_denied\":${bridge.http_denied},\"recent\":["
+    let top = "{\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${arch_str}\",\"image\":\"${json_esc(primary_img)}\",\"apps_count\":${apps.len()},\"kv_backend\":\"${kv_kind}\",\"worker_id\":${worker_id},\"pool_workers\":${pool_workers},\"uptime_ms\":${uptime_ms},\"mapped_kb\":${m.mapped_kb},\"snap_kb\":${m.snap_kb},\"vm_swaps\":${m.vm_swaps},\"total_runs\":${m.total_runs},\"ok_runs\":${m.ok_runs},\"fault_runs\":${m.fault_runs},\"timeout_runs\":${m.timeout_runs},\"denied_runs\":${m.denied_runs},\"total_hypercalls\":${m.total_hypercalls},\"avg_us\":${avg_us},\"last_us\":${m.last_total_us},\"max_us\":${m.max_total_us},\"kv_ops\":${bridge.kv_ops},\"http_calls\":${bridge.http_calls},\"http_denied\":${bridge.http_denied},\"recent\":["
     out.push_bytes(std.bytes.of_str(top))
     for i in 0u64..m.recent.len() {
         let r = m.recent[i]
@@ -367,7 +373,7 @@ priv fn load_hot_vm(app: LoadedApp) -> HotVm needs { hv.Sys } fails { petard.San
 
 /// Start the pre-warmed Multi-App hardware microVM HTTP daemon (blocks until stopped).
 pub fn serve(move config: Config) -> i32 needs {
-    hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio
+    hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio
 } {
     // Normalize single-image legacy mode into a default AppSpec
     let specs = Vec.new<AppSpec>()
@@ -426,6 +432,13 @@ pub fn serve(move config: Config) -> i32 needs {
                 }
             }
         }
+        let pol = s.pol
+        if s.kind == .Wasm && pol.heap_size < 2560u64 * 1024u64 {
+            pol.heap_size = 2560u64 * 1024u64
+            if pol.max_memory_bytes < 4096u64 * 1024u64 {
+                pol.max_memory_bytes = 4096u64 * 1024u64
+            }
+        }
         let ns = "petard:${s.name}:"
         apps.push(LoadedApp {
             name: s.name
@@ -436,21 +449,14 @@ pub fn serve(move config: Config) -> i32 needs {
             guest_image_bytes: gbytes
             payload: payload
             kv_namespace: ns
-            pol: s.pol
+            pol: pol
             runs: 0u64
             ok_runs: 0u64
             fault_runs: 0u64
         })
     }
 
-    let addr = try {
-        std.sys.SocketAddr.parse_ip(config.bind, config.port)?
-    } catch {
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("petard daemon: invalid bind address '${config.bind}:${config.port}'")
-            return 2i32
-        }
-    }
+    let is_unix = config.unix_path != ""
 
     // Pre-warm first app's hardware VM + snapshot immediately
     let hot = try {
@@ -462,20 +468,44 @@ pub fn serve(move config: Config) -> i32 needs {
         }
     }
 
-    let listener = try {
-        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None })?
-    } catch {
-        std.sys.IoError { .. } => {
-            HotVm.close(move hot)
-            std.sys.Stdio.eprintln("petard daemon: failed to listen on ${config.bind}:${config.port}")
-            return 1i32
+    let listener = if is_unix {
+        hv.unlink_socket(config.unix_path)
+        try {
+            std.sys.Unix.listen_with_mode(config.unix_path, 128i32, 0o600u32)?
+        } catch {
+            std.sys.IoError { .. } => {
+                HotVm.close(move hot)
+                std.sys.Stdio.eprintln("petard daemon: failed to listen on unix socket '${config.unix_path}'")
+                return 1i32
+            }
+        }
+    } else {
+        let addr = try {
+            std.sys.SocketAddr.parse_ip(config.bind, config.port)?
+        } catch {
+            std.Malformed { .. } => {
+                HotVm.close(move hot)
+                std.sys.Stdio.eprintln("petard daemon: invalid bind address '${config.bind}:${config.port}'")
+                return 2i32
+            }
+        }
+        try {
+            std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None })?
+        } catch {
+            std.sys.IoError { .. } => {
+                HotVm.close(move hot)
+                std.sys.Stdio.eprintln("petard daemon: failed to listen on ${config.bind}:${config.port}")
+                return 1i32
+            }
         }
     }
 
     let kv_kind = if config.kv_backend is .Some(_) { "bloodkey" } else { "memory" }
     let mapped_kb = hot.sb.plan.total_mapped_bytes / 1024u64
     let snap_kb = hot.snap.size_bytes() / 1024u64
-    let banner = "petard daemon ${abi.PETARD_VERSION} listening on http://${config.bind}:${config.port} (apps=${apps.len()}, kv=${kv_kind}, mapped=${mapped_kb}KB, warm_snap=${snap_kb}KB)\n"
+    let eff_pool = if config.pool_workers > 0u64 { config.pool_workers } else { 1u64 }
+    let listen_desc = if is_unix { "unix://${config.unix_path}" } else { "http://${config.bind}:${config.port}" }
+    let banner = "petard daemon ${abi.PETARD_VERSION} listening on ${listen_desc} (apps=${apps.len()}, kv=${kv_kind}, worker=${config.worker_id}/${eff_pool}, mapped=${mapped_kb}KB, warm_snap=${snap_kb}KB)\n"
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(banner))?; true } catch { std.sys.IoError { .. } => false }
 
     let bridge = petard.HostBridge.empty()
@@ -502,10 +532,10 @@ pub fn serve(move config: Config) -> i32 needs {
     }
 
     while true {
-        let fd_opt: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept(listener)?)
-        } catch {
-            std.sys.IoError { .. } => .None
+        let fd_opt: Option<std.os.Fd> = if is_unix {
+            try { .Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        } else {
+            try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
         }
         let conn = match fd_opt {
             .Some(c) => c
@@ -560,10 +590,10 @@ pub fn serve(move config: Config) -> i32 needs {
 
             // Control plane endpoints
             if method == "GET" && path == "/health" {
-                let h_json = "{\"ok\":true,\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${apps.len()},\"kv_backend\":\"${kv_kind}\",\"mapped_kb\":${metrics.mapped_kb},\"snap_kb\":${metrics.snap_kb}}\n"
+                let h_json = "{\"ok\":true,\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${apps.len()},\"kv_backend\":\"${kv_kind}\",\"worker_id\":${config.worker_id},\"pool_workers\":${eff_pool},\"mapped_kb\":${metrics.mapped_kb},\"snap_kb\":${metrics.snap_kb}}\n"
                 send_http(conn, "200 OK", "application/json", std.bytes.of_str(h_json))
             } else if method == "GET" && path == "/v1/metrics" {
-                let m_json = render_metrics_json(metrics, apps, bridge, std.sys.Clock.now(), abi.arch_name(hv.host_arch()), kv_kind)
+                let m_json = render_metrics_json(metrics, apps, bridge, std.sys.Clock.now(), abi.arch_name(hv.host_arch()), kv_kind, config.worker_id, eff_pool)
                 send_http(conn, "200 OK", "application/json", std.bytes.of_str("${m_json}\n"))
             } else if method == "GET" && path == "/v1/apps" {
                 let a_json = render_apps_json(apps)
@@ -648,11 +678,7 @@ pub fn serve(move config: Config) -> i32 needs {
                                     v
                                 }
                                 .Lua => build_lua_envelope(apps[idx].payload, method, path, body)
-                                .Wasm => {
-                                    let v = Vec.with_capacity<u8>(apps[idx].payload.len())
-                                    for wi in 0u64..apps[idx].payload.len() { v.push(apps[idx].payload[wi]) }
-                                    v
-                                }
+                                .Wasm => build_lua_envelope(apps[idx].payload, method, path, body)
                             }
 
                             let run_res: Option<petard.RunResult> = try {

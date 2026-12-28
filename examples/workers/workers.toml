@@ -25,3 +25,10 @@ name = "sha256"
 kind = "native"
 route = "/sha256"
 image = "target/guests/sha256.bin"
+
+[[app]]
+name = "blood"
+kind = "wasm"
+route = "/blood"
+src = "target/workers/blood_worker.wasm"
+allow_kv = true

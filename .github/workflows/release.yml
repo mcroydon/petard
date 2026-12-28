@@ -53,12 +53,13 @@ jobs:
         run: |
           mkdir -p dist target
           blood build petard_cli.main --opt 3 --lto thin -o "dist/petard-$SUFFIX"
-          chmod +x "dist/petard-$SUFFIX" scripts/build_guests.sh scripts/sign-macos.sh
+          chmod +x "dist/petard-$SUFFIX" scripts/build_guests.sh scripts/build_wasm_workers.sh scripts/sign-macos.sh
           if [ "$(uname -s)" = "Darwin" ]; then
             ./scripts/sign-macos.sh "dist/petard-$SUFFIX"
           fi
           cp "dist/petard-$SUFFIX" target/petard
           ./scripts/build_guests.sh
+          ./scripts/build_wasm_workers.sh
           ./target/petard inspect target/guests/hello.bin
           if ./target/petard check-hv; then
             python3 tools/conformance/security_probe.py

@@ -1,0 +1,81 @@
+/// Real Blood-to-Wasm Edge Worker (`blood build --target wasm32-unknown-unknown`).
+///
+/// Runs inside Petard's hardware-isolated `wasm_guest` microVM, inspects the incoming
+/// HTTP request (`req_method`, `req_path`, `req_body`), increments an isolated per-app
+/// counter in `bloodkey` KV (`petard:blood:visits`), and writes the HTTP response body.
+namespace blood_worker
+
+extern service Petard {
+    fn write_out(buf: [u8]) -> u32 = "petard_write_out"
+    fn req_method(mut dst: [u8]) -> u32 = "petard_req_method"
+    fn req_path(mut dst: [u8]) -> u32 = "petard_req_path"
+    fn req_body(mut dst: [u8]) -> u32 = "petard_req_body"
+    fn kv_get(key: [u8], mut val: [u8]) -> i32 = "petard_kv_get"
+    fn kv_set(key: [u8], val: [u8]) -> i32 = "petard_kv_set"
+}
+
+priv fn parse_u64_buf(buf: [u8], n: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let c = buf[i]
+        if c >= 48u8 && c <= 57u8 {
+            acc = acc * 10u64 + (c - 48u8).to_u64()
+        }
+    }
+    acc
+}
+
+priv fn fmt_u64_buf(v: u64, mut out: [u8]) -> u64 {
+    if v == 0u64 {
+        out[0u64] = 48u8
+        return 1u64
+    }
+    let tmp = [0u8; 24]
+    let n: u64 = 0u64
+    let cur = v
+    while cur > 0u64 && n < 24u64 {
+        tmp[n] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        n = n + 1u64
+    }
+    for i in 0u64..n {
+        out[i] = tmp[n - 1u64 - i]
+    }
+    n
+}
+
+@export("run")
+pub fn handle() {
+    provide { Petard } {
+        let m_buf = [0u8; 16]
+        let m_len = Petard.req_method(mut m_buf).to_u64()
+
+        let p_buf = [0u8; 128]
+        let p_len = Petard.req_path(mut p_buf).to_u64()
+
+        let b_buf = [0u8; 256]
+        let b_len = Petard.req_body(mut b_buf).to_u64()
+
+        let key = [118u8, 105u8, 115u8, 105u8, 116u8, 115u8] // "visits"
+        let v_buf = [0u8; 32]
+        let got = Petard.kv_get(key, mut v_buf)
+        let visits: u64 = if got > 0i32 { parse_u64_buf(v_buf, got.to_u64()) } else { 0u64 }
+        visits = visits + 1u64
+
+        let next_buf = [0u8; 24]
+        let next_len = fmt_u64_buf(visits, mut next_buf)
+        let _ = Petard.kv_set(key, next_buf[0u64..next_len])
+
+        let _ = Petard.write_out(std.bytes.of_str("worker=blood_wasm method="))
+        let _ = Petard.write_out(m_buf[0u64..m_len])
+        let _ = Petard.write_out(std.bytes.of_str(" path="))
+        let _ = Petard.write_out(p_buf[0u64..p_len])
+        let _ = Petard.write_out(std.bytes.of_str(" visits="))
+        let _ = Petard.write_out(next_buf[0u64..next_len])
+        if b_len > 0u64 {
+            let _ = Petard.write_out(std.bytes.of_str(" body="))
+            let _ = Petard.write_out(b_buf[0u64..b_len])
+        }
+        let _ = Petard.write_out([10u8])
+    }
+}

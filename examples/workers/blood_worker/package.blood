@@ -1,0 +1,10 @@
+Package {
+    name: "blood_worker"
+    version: "0.2.0"
+    ffi: Ffi {
+        symbols: ["petard_*", "run"]
+        common: Link {
+            ld_flags: ["--allow-undefined", "--export-memory"]
+        }
+    }
+}

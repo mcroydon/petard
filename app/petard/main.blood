@@ -89,8 +89,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  petard wasm <module.wasm> [--guest target/guests/wasm_guest.bin] [--timeout-ms N] [--json]")
     println("  petard bench <image> [--iters N] [--cold-iters N] [--input STR]")
     println("  petard daemon [--config workers.toml | --image <image>] [--bind 127.0.0.1] [--port 8477]")
-    println("                [--kv-backend bloodkey://127.0.0.1:6379] [policy flags...]")
-    println("  petard top | --tui [--host 127.0.0.1] [--port 8477] [--once]")
+    println("                [--unix /tmp/petard.sock] [--workers N] [--kv-backend bloodkey://127.0.0.1:6379] [policy flags...]")
+    println("  petard top | --tui [--host 127.0.0.1] [--port 8477] [--unix /tmp/petard.sock] [--once]")
 }
 
 priv fn cmd_check_hv() -> i32 needs { hv.Sys, std.sys.Stdio } {
@@ -202,6 +202,9 @@ priv fn cmd_run(args: [str]) -> i32 needs {
             i = i + 2u64
         } else if a == "--max-mem-kb" && i + 1u64 < args.len() {
             if parse_u64(args[i + 1u64]) is .Some(v) { pol.max_memory_bytes = v * 1024u64 }
+            i = i + 2u64
+        } else if a == "--heap-kb" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { pol.heap_size = v * 1024u64 }
             i = i + 2u64
         } else if a == "--max-out-kb" && i + 1u64 < args.len() {
             if parse_u64(args[i + 1u64]) is .Some(v) { pol.max_output_bytes = v * 1024u64 }
@@ -335,11 +338,15 @@ priv fn cmd_run(args: [str]) -> i32 needs {
 }
 
 priv fn cmd_daemon(args: [str]) -> i32 needs {
-    hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio
+    hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks
 } {
     let config_path = ""
     let bind = ""
     let port_opt: Option<u16> = .None
+    let unix_path = ""
+    let workers_opt: Option<u64> = .None
+    let worker_id: u64 = 0u64
+    let pool_workers: u64 = 1u64
     let image_path = ""
     let lua_guest = "target/guests/lua_guest.bin"
     let wasm_guest = "target/guests/wasm_guest.bin"
@@ -355,6 +362,20 @@ priv fn cmd_daemon(args: [str]) -> i32 needs {
             i = i + 2u64
         } else if a == "--image" && i + 1u64 < args.len() {
             image_path = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--unix" && i + 1u64 < args.len() {
+            unix_path = args[i + 1u64]
+            i = i + 2u64
+        } else if a == "--workers" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) {
+                if v >= 1u64 && v <= 64u64 { workers_opt = .Some(v) }
+            }
+            i = i + 2u64
+        } else if a == "--worker-id" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { worker_id = v }
+            i = i + 2u64
+        } else if a == "--pool-workers" && i + 1u64 < args.len() {
+            if parse_u64(args[i + 1u64]) is .Some(v) { pool_workers = v }
             i = i + 2u64
         } else if a == "--lua-guest" && i + 1u64 < args.len() {
             lua_guest = args[i + 1u64]
@@ -442,21 +463,55 @@ priv fn cmd_daemon(args: [str]) -> i32 needs {
         }
         if bind != "" { config.bind = bind.clone() }
         if port_opt is .Some(p) { config.port = p }
+        if unix_path != "" { config.unix_path = unix_path.clone() }
+        if workers_opt is .Some(w) { config.workers = w }
+        config.worker_id = worker_id
+        config.pool_workers = if pool_workers > 1u64 { pool_workers } else { config.workers }
         if kv_override is .Some(bcfg) { config.kv_backend = .Some(move bcfg) }
         for sec in move secrets { config.secrets.push(move sec) }
+
+        if config.workers > 1u64 {
+            let self_exe = try {
+                std.sys.Process.self_path()?
+            } catch {
+                std.sys.IoError { .. } => {
+                    eprintln("ERROR: cannot determine petard executable path for worker pool")
+                    return 1i32
+                }
+            }
+            return daemon.serve_pool(self_exe, args, config.bind, config.port, config.unix_path, config.workers)
+        }
         return daemon.serve(move config)
     }
 
     if image_path == "" {
-        eprintln("Usage: petard daemon --config <workers.toml> | --image <guest.bin> [--bind 127.0.0.1] [--port 8477]")
+        eprintln("Usage: petard daemon --config <workers.toml> | --image <guest.bin> [--bind 127.0.0.1] [--port 8477] [--unix PATH] [--workers N]")
         return 2i32
     }
 
     let eff_bind = if bind != "" { bind.clone() } else { "127.0.0.1" }
     let eff_port = match port_opt { .Some(p) => p, .None => 8477u16 }
+    let eff_workers = match workers_opt { .Some(w) => w, .None => 1u64 }
+
+    if eff_workers > 1u64 {
+        let self_exe = try {
+            std.sys.Process.self_path()?
+        } catch {
+            std.sys.IoError { .. } => {
+                eprintln("ERROR: cannot determine petard executable path for worker pool")
+                return 1i32
+            }
+        }
+        return daemon.serve_pool(self_exe, args, eff_bind, eff_port, unix_path, eff_workers)
+    }
+
     let config = daemon.Config {
         bind: eff_bind
         port: eff_port
+        unix_path: unix_path.clone()
+        workers: 1u64
+        worker_id: worker_id
+        pool_workers: pool_workers
         image_path: image_path.clone()
         lua_guest_path: lua_guest.clone()
         wasm_guest_path: wasm_guest.clone()
@@ -631,6 +686,12 @@ priv fn cmd_runtime_shortcut(kind: str, default_guest: str, args: [str]) -> i32 
     let run_args = Vec.new<str>()
     run_args.push("run")
     run_args.push("") // placeholder for guest_path
+    if kind == "wasm" {
+        run_args.push("--heap-kb")
+        run_args.push("2560")
+        run_args.push("--max-mem-kb")
+        run_args.push("4096")
+    }
     let i: u64 = 1u64
     let got_target = false
     while i < args.len() {
@@ -658,7 +719,7 @@ priv fn cmd_runtime_shortcut(kind: str, default_guest: str, args: [str]) -> i32 
 }
 
 pub fn main() {
-    provide { std.sys.Host, hv.Sys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, hv.Sys } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         let code: i32 = if args.len() == 0u64 {

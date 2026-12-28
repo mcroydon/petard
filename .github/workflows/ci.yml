@@ -50,12 +50,13 @@ jobs:
             exit 1
           fi
 
-      - name: Build petard binary and freestanding guests
+      - name: Build petard binary, freestanding guests, and Blood-to-Wasm worker
         run: |
           mkdir -p target
           blood build petard_cli.main -o target/petard
-          chmod +x scripts/build_guests.sh scripts/sign-macos.sh
+          chmod +x scripts/build_guests.sh scripts/build_wasm_workers.sh scripts/sign-macos.sh
           ./scripts/build_guests.sh
+          ./scripts/build_wasm_workers.sh
           if [ "$(uname -s)" = "Darwin" ]; then
             ./scripts/sign-macos.sh target/petard
           fi

@@ -97,4 +97,9 @@ uint64_t petard_hv_snapshot_ram_size(uint64_t handle);
 int32_t petard_hv_snapshot_ram_save(uint64_t handle, uint8_t *dst, size_t cap);
 int32_t petard_hv_snapshot_ram_restore(uint64_t handle, const uint8_t *src, size_t len);
 
+/* Multi-process worker pool & Unix socket helpers (implemented in petard_pool.c). */
+int32_t petard_hv_spawn_child(const uint8_t *argv_nul, size_t len);
+int32_t petard_hv_stop_child(int32_t pid);
+int32_t petard_hv_unlink_path(const uint8_t *path, size_t len);
+
 #endif

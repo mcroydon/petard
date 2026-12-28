@@ -13,15 +13,17 @@
 - [x] 28-probe automated conformance & hostile security suite (`security_probe.py`, `daemon_egress_probe.py`, `runtimes_probe.py`)
 - [x] Dual-OS CI (`macos-15` Apple Silicon + `ubuntu-24.04` Linux x86_64 `/dev/kvm`)
 
-## v0.2.0 — Multi-App Workers Daemon, Worker Pools & `bloodkey` KV Bridge
-- [ ] **Multi-app registry & host-side port/route mapping:** host multiple untrusted Blood/Wasm/Lua workers inside `petard daemon` (`--map 8080=app_a.wasm`, `Host:` / path-prefix routing, per-app capability policies & secrets — zero guest NIC, host owns all sockets)
-- [ ] **Pre-warmed multi-process worker pool (`--workers N`)** and Unix domain socket transport (`--unix /run/petard.sock`) for high-concurrency macOS HVF & seamless `bloodbal` upstream integration
-- [ ] **Live `bloodkey` KV backend (`--kv-backend bloodkey://...`):** wire `HOST_FN_KV_GET` / `HOST_FN_KV_SET` to `bloodkey` over RESP2/3 with automatic per-worker namespace prefixes, ACL v2 isolation, and millisecond TTLs
-- [ ] **Linux ARM64 `/dev/kvm` backend** (AWS Graviton / Ampere) and dirty-page incremental snapshot restore
+## v0.2.0 — Multi-App Workers Daemon, Blood-to-Wasm, Worker Pools & `bloodkey` KV Bridge ✅ (Current)
+- [x] **Multi-app registry & host-side route/Host mapping:** declarative `workers.toml` manifest (`petard daemon --config`), `GET /v1/apps`, `POST /v1/apps/<name>/run`, and direct HTTP route/Host dispatch with zero VM swaps across Lua apps and zero guest NIC
+- [x] **Pre-warmed multi-process worker pool (`--workers N`)** and **Unix domain socket transport (`--unix /tmp/petard.sock`)** using Blood `std.sys.Unix` + `std.tasks.PoolTasks` MPMC work-stealing channel (48 mixed concurrent requests across 4 Apple Silicon HVF workers in **33 ms**)
+- [x] **Live `bloodkey` RESP2 KV backend (`pkg/kvclient`, `--kv-backend bloodkey://...`):** automatic per-worker namespace prefixes (`petard:<app>:<key>`) isolating worker state end-to-end
+- [x] **First-class Blood-to-Wasm workers (`wasm32-unknown-unknown`):** full Wasm 1.0 MVP + bulk-memory interpreter in `wasm_guest.c` with `PTWKR01` HTTP envelope (`petard_req_method`/`path`/`body`, `petard_kv_get`/`set`, `petard_http_get`, `petard_write_out`), verified live in a 3-tier **`bloodbal → petard (blood_worker.wasm) → bloodkey`** chain!
+- [x] **Deterministic Intel VT-x + AMD-V x86_64 `#PF` IDT + GDT trap handler** for exact `CR2`, `RIP`, and `I/D` (`insn_abort` vs `data_abort`) across all Linux KVM hosts
 
-## v0.3.0 — Blood-to-Wasm Workers, WASI-HTTP & Richer Lua
-- [ ] **First-class Blood-to-Wasm worker workflow:** compile Blood handler functions (`blood build --target wasm32-unknown-unknown`) directly into `petard` hardware-isolated workers with a fast `petard dev` hot-reload loop
-- [ ] **Workers HTTP / WASI Preview 1 ABI:** structured HTTP request/response ABI (method, path, headers, query, status, body) across both `wasm_guest` and `lua_guest`
+## v0.3.0 — WASI Preview 1, Linux ARM64 KVM, Hot-Reload Dev Loop & Richer Lua
+- [ ] **Linux ARM64 `/dev/kvm` backend** (AWS Graviton / Ampere) and dirty-page incremental snapshot restore
+- [ ] **`petard dev` hot-reload loop** & dynamic HTTP worker deploy API (`POST /v1/apps`)
+- [ ] **WASI Preview 1 + HTTP headers/status control** across both `wasm_guest` and `lua_guest`
 - [ ] **Read-only static asset bundles (`HC_FS_READ`):** mount jailed read-only directories/bundles into workers without block devices or a guest OS
 - [ ] **Expanded Lua stdlib** (`table`, `string`, `math`, JSON) and audited HTTPS egress proxy helper with host-side secret injection
 

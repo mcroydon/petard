@@ -15,7 +15,9 @@ Measured directly with `petard bench` using real hardware microVMs (`1360 KB` ma
 | `hello.bin` (native ARM64) | **122 µs** P50 (`7,023` VMs/s) | **23.5 µs** P50 / **36.0 µs** P99 | **41,384 runs/sec** |
 | `echo_upper.bin` (heap I/O) | **92 µs** P50 (`9,467` VMs/s) | **30.6 µs** P50 / **47.0 µs** P99 | **31,619 runs/sec** |
 | `sha256.bin` (SHA-256 compute) | **99 µs** P50 (`8,470` VMs/s) | **31.4 µs** P50 / **47.8 µs** P99 | **30,908 runs/sec** |
-| `petard daemon` (100x HTTP `/v1/run`) | — | **36 µs** avg VM / **0.21 ms** end-to-end HTTP | **~4,800 HTTP req/s** |
+| `petard daemon` (100x HTTP `/v1/run`) | — | **33–37 µs** avg VM / **0.20 ms** end-to-end HTTP | **~4,800 HTTP req/s** |
+| `petard daemon --workers 4` (48 mixed: SHA-256 + Lua + Blood-Wasm) | — | **33 ms total** across 4 HVF workers (`0.68 ms`/req) | **~1,450 mixed req/s** |
+| `blood_worker.wasm` (Blood compiled to Wasm + KV) | **613 µs** | **~1.0 ms** (`8.8 KB` `.wasm`) | — |
 | `lua_guest.bin` (Lua loop + `print`) | **166 µs** P50 (`4,560` VMs/s) | **66.4 µs** P50 / **105.2 µs** P99 | **14,821 runs/sec** |
 | `wasm_guest.bin` (`fib(20)` / `write_mem`) | ~150 µs | **46–52 µs** | — |
 
@@ -98,20 +100,25 @@ blood build petard_cli.main -o target/petard
 # Benchmark cold-boot and sub-millisecond warm snapshot restore
 ./target/petard bench target/guests/sha256.bin --cold-iters 50 --iters 2000
 
-# Start pre-warmed snapshot HTTP daemon + live terminal dashboard
-./target/petard daemon --image target/guests/sha256.bin --port 8477
-./target/petard top --port 8477
+# Start multi-app Workers daemon (Lua + Blood-to-Wasm + native) with 4 hardware VM workers + bloodkey KV
+./scripts/build_wasm_workers.sh
+./target/petard daemon --config examples/workers/workers.toml --workers 4 --kv-backend bloodkey://127.0.0.1:6379 --port 8477
+
+# Or listen on a Unix domain socket and attach live terminal dashboard
+./target/petard daemon --config examples/workers/workers.toml --unix /tmp/petard.sock
+./target/petard top --unix /tmp/petard.sock
 ```
 
 ## Security & Conformance Suite
 
-Run all unit tests, lint checks, and 28 real hardware microVM probes (including 8 hostile escape/DoS guests, SSRF/IMDS egress blocking, and hostile Lua/Wasm tests):
+Run all unit tests, lint checks, and 40 real hardware microVM probes (including 8 hostile escape/DoS guests, SSRF/IMDS egress blocking, hostile Lua/Wasm tests, Unix sockets, 4-worker pool concurrency, and the live 3-tier `bloodbal → petard (blood_worker.wasm) → bloodkey` stack):
 
 ```bash
 blood check && blood lint && blood test
 python3 tools/conformance/security_probe.py       # 13/13 native & hostile hardware traps
 python3 tools/conformance/daemon_egress_probe.py  # 7/7 KV, secret-injected HTTP, daemon & TUI
 python3 tools/conformance/runtimes_probe.py       # 8/8 Lua & Wasm inside hardware microVMs
+python3 tools/conformance/workers_stack_probe.py  # 12/12 multi-app, blood.wasm, bloodkey, unix & 4-worker pool
 ```
 
 ## Roadmap, Security & Changelog

@@ -1,0 +1,285 @@
+/// Multi-process hardware microVM worker pool (`petard daemon --workers N`).
+///
+/// Spawns N independent `petard daemon` worker OS processes — each holding its own
+/// dedicated Apple Silicon HVF or Linux KVM hardware VM + warm snapshot — bound to
+/// private Unix domain sockets (`/tmp/petard-pool-<pid>-w<i>.sock`).
+///
+/// A shared MPMC `std.sync.Channel<std.os.Fd>` + N concurrent `std.tasks.Tasks` proxy
+/// threads dispatch incoming TCP or Unix HTTP requests across all N hardware VMs
+/// simultaneously with zero head-of-line blocking and double OS + hardware isolation.
+namespace daemon
+
+priv fn wait_worker_ready(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..80u64 {
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.connect(sock_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match fd_opt {
+            .Some(fd) => {
+                let req = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                let ok = try {
+                    std.sys.Net.send(fd, std.bytes.of_str(req))?
+                    let resp = std.bytes.Bytes.with_capacity(256u64)
+                    let n = std.sys.Net.recv_upto(fd, mut resp, 256u64)?
+                    n > 0u64
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+                if ok { return true }
+            }
+            .None => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+    false
+}
+
+priv fn proxy_one_http(client: std.os.Fd, worker_sock: str) needs { std.sys.Unix, std.sys.Net } {
+    // Read complete HTTP request from client (up to 1 MB)
+    let req = std.bytes.Bytes.with_capacity(4096u64)
+    let header_end: Option<u64> = .None
+    let content_len: u64 = 0u64
+    while req.len() < 1024u64 * 1024u64 {
+        let n = try {
+            std.sys.Net.recv_upto(client, mut req, 16384u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        if header_end is .None {
+            let found = find_header_end(req.view_of())
+            if found is .Some(hend) {
+                header_end = .Some(hend)
+                content_len = parse_content_length(req.view_of()[0u64..hend])
+            }
+        }
+        if header_end is .Some(hend) {
+            if req.len() >= hend + content_len { break }
+        }
+    }
+    if req.len() == 0u64 { return }
+
+    let wfd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(worker_sock)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let wfd = match wfd_opt {
+        .Some(f) => f
+        .None => {
+            send_http(client, "502 Bad Gateway", "application/json", std.bytes.of_str("{\"error\":\"worker_unavailable\"}\n"))
+            return
+        }
+    }
+
+    let sent = try {
+        std.sys.Net.send(wfd, req.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent {
+        let _ = try { std.sys.Net.close(move wfd)?; true } catch { std.sys.IoError { .. } => false }
+        send_http(client, "502 Bad Gateway", "application/json", std.bytes.of_str("{\"error\":\"worker_send_failed\"}\n"))
+        return
+    }
+
+    // Stream raw HTTP response from worker straight back to client
+    let resp = std.bytes.Bytes.with_capacity(4096u64)
+    while resp.len() < 2u64 * 1024u64 * 1024u64 {
+        let n = try {
+            std.sys.Net.recv_upto(wfd, mut resp, 32768u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+    }
+    let _ = try { std.sys.Net.close(move wfd)?; true } catch { std.sys.IoError { .. } => false }
+
+    if resp.len() > 0u64 {
+        let _ = try { std.sys.Net.send(client, resp.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn enqueue_conn(ch: std.sync.Channel<std.os.Fd>, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    match ch.try_send(move conn) {
+        .Ok { .. } => {}
+        .Err { error } => {
+            match error {
+                .Full { item } => {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    enqueue_conn(ch, move item)
+                }
+                .Closed { item } => {
+                    let _ = try { std.sys.Net.close(move item)?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+    }
+}
+
+/// Start a multi-process hardware microVM pool (`workers > 1`) backed by N child
+/// `petard daemon` processes over Unix domain sockets.
+pub fn serve_pool(
+    self_exe: str
+    raw_daemon_args: [str]
+    bind: str
+    port: u16
+    unix_path: str
+    workers: u64
+) -> i32 needs {
+    hv.Sys, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks
+} {
+    let parent_pid = std.sys.Process.pid()
+    let pids = Vec.with_capacity<i32>(workers)
+    let socks = Vec.with_capacity<str>(workers)
+
+    // Spawn N child workers with --workers 1 --unix /tmp/petard-pool-<pid>-w<i>.sock
+    for wi in 0u64..workers {
+        let sock = "/tmp/petard-pool-${parent_pid}-w${wi}.sock"
+        hv.unlink_socket(sock)
+
+        let argv = Vec.new<str>()
+        argv.push(self_exe.clone())
+        argv.push("daemon")
+        // Copy user flags except --bind, --port, --unix, --workers, --worker-id, --pool-workers
+        let i: u64 = 1u64
+        while i < raw_daemon_args.len() {
+            let a = raw_daemon_args[i]
+            if (a == "--bind" || a == "--port" || a == "--unix" || a == "--workers" || a == "--worker-id" || a == "--pool-workers") && i + 1u64 < raw_daemon_args.len() {
+                i = i + 2u64
+            } else {
+                argv.push(a.clone())
+                i = i + 1u64
+            }
+        }
+        argv.push("--workers")
+        argv.push("1")
+        argv.push("--unix")
+        argv.push(sock.clone())
+        argv.push("--worker-id")
+        argv.push("${wi}")
+        argv.push("--pool-workers")
+        argv.push("${workers}")
+
+        let child_pid = try {
+            hv.spawn_worker_process(argv)?
+        } catch {
+            hv.Error { detail, .. } => {
+                std.sys.Stdio.eprintln("petard pool: failed to spawn worker ${wi}: ${detail}")
+                for k in 0u64..pids.len() { hv.stop_worker_process(pids[k]) }
+                return 1i32
+            }
+        }
+        pids.push(child_pid)
+        socks.push(move sock)
+    }
+
+    // Wait for all N workers to be healthy
+    for wi in 0u64..workers {
+        if !wait_worker_ready(socks[wi]) {
+            std.sys.Stdio.eprintln("petard pool: worker ${wi} failed to become ready on ${socks[wi]}")
+            for k in 0u64..pids.len() { hv.stop_worker_process(pids[k]) }
+            for k in 0u64..socks.len() { hv.unlink_socket(socks[k]) }
+            return 1i32
+        }
+    }
+
+    // Bind public listener (Unix socket OR TCP)
+    let is_unix = unix_path != ""
+    let listener = if is_unix {
+        hv.unlink_socket(unix_path)
+        try {
+            std.sys.Unix.listen_with_mode(unix_path, 256i32, 0o600u32)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("petard pool: failed to bind unix socket '${unix_path}'")
+                for k in 0u64..pids.len() { hv.stop_worker_process(pids[k]) }
+                for k in 0u64..socks.len() { hv.unlink_socket(socks[k]) }
+                return 1i32
+            }
+        }
+    } else {
+        let addr = try {
+            std.sys.SocketAddr.parse_ip(bind, port)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("petard pool: invalid bind address '${bind}:${port}'")
+                for k in 0u64..pids.len() { hv.stop_worker_process(pids[k]) }
+                for k in 0u64..socks.len() { hv.unlink_socket(socks[k]) }
+                return 2i32
+            }
+        }
+        try {
+            std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256i32, v6_only: .None })?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("petard pool: failed to listen on ${bind}:${port}")
+                for k in 0u64..pids.len() { hv.stop_worker_process(pids[k]) }
+                for k in 0u64..socks.len() { hv.unlink_socket(socks[k]) }
+                return 1i32
+            }
+        }
+    }
+
+    let endpoint = if is_unix { "unix://${unix_path}" } else { "http://${bind}:${port}" }
+    let banner = "petard pool ${abi.PETARD_VERSION} listening on ${endpoint} (${workers} isolated hardware microVM worker processes ready)\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(banner))?; true } catch { std.sys.IoError { .. } => false }
+
+    // MPMC work-stealing channel: N concurrent PoolTasks threads each owning 1 worker Unix socket
+    let ch = std.sync.Channel.new<std.os.Fd>(workers * 16u64)
+    scope {
+        let tasks = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(workers)
+        for wi in 0u64..workers {
+            let idx = wi
+            let t = fork {
+                let wsock = socks[idx]
+                while true {
+                    let fd_opt: Option<std.os.Fd> = try {
+                        .Some(ch.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => .None
+                    }
+                    match fd_opt {
+                        .Some(conn) => {
+                            proxy_one_http(conn, wsock)
+                            let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                        .None => break
+                    }
+                }
+            }
+            tasks.push(move t)
+        }
+
+        // Main accept loop pushes accepted connections to idle worker processes
+        while true {
+            let conn_opt: Option<std.os.Fd> = if is_unix {
+                try { .Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+            } else {
+                try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+            }
+            match conn_opt {
+                .Some(conn) => enqueue_conn(ch, move conn)
+                .None => continue
+            }
+        }
+
+        std.sync.Channel.close(ch)
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    std.sync.Channel.close(ch)
+    std.sync.Channel.close_drain(move ch) { move fd =>
+        let _ = try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
+    for k in 0u64..pids.len() { hv.stop_worker_process(pids[k]) }
+    for k in 0u64..socks.len() { hv.unlink_socket(socks[k]) }
+    0i32
+}

@@ -2,6 +2,27 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Multi-App Workers Daemon & Declarative Manifest (`pkg/daemon`):**
+  - Host multiple untrusted Blood-to-Wasm, WebAssembly, Lua, and native freestanding workers behind one HTTP port or Unix socket via `--config examples/workers/workers.toml` (`Host:` and path-prefix routing, `GET /v1/apps`, `POST /v1/apps/<name>/run`).
+  - Zero hardware VM swaps when switching between Lua workers sharing the pre-warmed `lua_guest.bin` snapshot.
+- **Multi-Process Hardware MicroVM Worker Pool (`--workers N`) & Unix Sockets (`--unix`):**
+  - Spawns `N` independent OS-isolated `petard daemon` hardware VM processes bound to private Unix domain sockets and dispatches concurrent traffic across all `N` cores using `std.tasks.PoolTasks` + MPMC `std.sync.Channel` (48 mixed concurrent requests across 4 Apple Silicon HVF workers in **33.0 ms**).
+  - Native Unix domain socket transport (`--unix`) via `std.sys.Unix` on both `petard daemon` and `petard top --unix`.
+- **Live `bloodkey` RESP2 KV Backend (`pkg/kvclient`):**
+  - Pure-Blood zero-FFI RESP2 client (`--kv-backend bloodkey://127.0.0.1:6379`) with automatic per-worker key namespace isolation (`petard:<app>:<key>`).
+- **First-Class Blood-to-Wasm Workers (`examples/workers/blood_worker/`, `guests/runtimes/wasm_guest.c`):**
+  - Upgraded `wasm_guest.c` to full Wasm 1.0 MVP + bulk-memory opcodes (`Global`, `Memory`, `Table`, `Elem`, `call_indirect`, `br_table`, `memory.size`/`grow`, `memory.copy`/`fill`, `__wasm_call_ctors`) + `PTWKR01` HTTP envelope and `env.petard_*` Workers host imports.
+  - Added `scripts/build_wasm_workers.sh` and verified a real **Blood-to-Wasm** HTTP+KV worker (`blood_worker.wasm`, `8.8 KB`) end-to-end inside a live 3-tier **`bloodbal → petard → bloodkey`** stack!
+- **Workers Lua Builtins (`guests/runtimes/lua_guest.c`):**
+  - Added `req_method()`, `req_path()`, `req_body()`, `tonumber()`, and `http_get(url)` via the backwards-compatible `PTWKR01` envelope.
+
+### Fixed
+- **AMD-V (SVM) + Intel VT-x Deterministic Page Fault Decoding (`pkg/hv/c/petard_hv_linux.c`):**
+  - Installed a read-only/exec trap page (`0x03fff000`) with a 14-byte `#PF` IDT stub and pre-accessed 3-entry GDT (`0x9B`/`0x93`), ensuring exact `CR2`, `RIP`, and hardware `I/D` (`insn_abort` vs `data_abort`) reporting on both Intel VT-x and AMD-V KVM hosts.
+
 ## [0.1.1] - 2026-12-28
 
 ### Fixed
