@@ -2,6 +2,15 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.1.1] - 2026-12-28
+
+### Fixed
+- **Linux x86_64 `/dev/kvm` Hardware Virtualization:**
+  - Added `sdk/petard_linux.ld` deterministic 16 KB W^X ELF64 linker script (`>= 0x20000`) for freestanding Linux guests.
+  - Configured `KVM_SET_TSS_ADDR`, `KVM_SET_IDENTITY_MAP_ADDR`, valid Intel VT-x `TR`/`LDT` segments, writable hardware page-table backing (unmapped in guest VA), and `KVM_SET_CPUID2` (from `KVM_GET_SUPPORTED_CPUID`) so `EFER.NXE` and `CR4.OSFXSR` validate cleanly.
+  - Verified all **28/28** hardware microVM probes (13 native/hostile, 7 daemon/KV/SSRF/TUI, 8 Lua & Wasm) green on live `ubuntu-24.04` `/dev/kvm` CI (`110.4 µs` P50 warm snapshot restore under nested virtualization).
+- **Blood Edge Workers Roadmap:** Updated `ROADMAP.md` and `README.md` with the lightweight pure-Blood Cloudflare Workers-style stack (`bloodbal` + `petard` + `bloodkey`).
+
 ## [0.1.0] - 2026-12-28
 
 ### Added
