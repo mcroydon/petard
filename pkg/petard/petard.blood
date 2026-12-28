@@ -467,6 +467,29 @@ pub fn Sandbox.run_with_bridge(
     input: [u8]
     mut bridge: HostBridge
 ) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
+    run_core(sb, input, mut bridge, false, { _k, _c => .None }, { _k, _v => false })?
+}
+
+/// Execute the guest with direct in-process Blood-to-Blood KV hooks (e.g. embedded `bloodkey`
+/// `store.Store`), bypassing RESP2 & TCP loopback completely.
+pub fn Sandbox.run_with_kv(
+    sb: Sandbox
+    input: [u8]
+    mut bridge: HostBridge
+    on_kv_get: (str, u64) -> Option<Vec<u8>>
+    on_kv_set: (str, [u8]) -> bool
+) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
+    run_core(sb, input, mut bridge, true, on_kv_get, on_kv_set)?
+}
+
+priv fn run_core(
+    sb: Sandbox
+    input: [u8]
+    mut bridge: HostBridge
+    use_kv_hooks: bool
+    on_kv_get: (str, u64) -> Option<Vec<u8>>
+    on_kv_set: (str, [u8]) -> bool
+) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
     write_boot_info(sb.vm, sb.plan, input.len())?
 
     let output = Vec.new<u8>()
@@ -804,7 +827,9 @@ pub fn Sandbox.run_with_bridge(
                                 let val = Vec.with_capacity<u8>(req_len - 4u64 - klen)
                                 for i in (4u64 + klen)..req_len { val.push(req_buf[i]) }
                                 bridge.kv_ops = bridge.kv_ops + 1u64
-                                if bridge.kv_backend is .Some(bcfg) {
+                                if use_kv_hooks {
+                                    if on_kv_set(full_key, val) { 0u64 } else { 2u64 }
+                                } else if bridge.kv_backend is .Some(bcfg) {
                                     let ok_bk = try {
                                         kvclient.kv_set(bcfg, full_key, val)?
                                         0u64
@@ -829,7 +854,18 @@ pub fn Sandbox.run_with_bridge(
                         let key = bytes_to_str(req_buf)
                         let full_key = if bridge.kv_namespace != "" { "${bridge.kv_namespace}${key}" } else { key }
                         bridge.kv_ops = bridge.kv_ops + 1u64
-                        let found_len: u64 = if bridge.kv_backend is .Some(bcfg) {
+                        let found_len: u64 = if use_kv_hooks {
+                            match on_kv_get(full_key, resp_cap) {
+                                .Some(val) => {
+                                    let n = if val.len() < resp_cap { val.len() } else { resp_cap }
+                                    if n > 0u64 {
+                                        try { sb.vm.mem_write(resp_gpa, val[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                                    }
+                                    n
+                                }
+                                .None => 18_446_744_073_709_551_615u64
+                            }
+                        } else if bridge.kv_backend is .Some(bcfg) {
                             let bk_val: Option<Vec<u8>> = try {
                                 kvclient.kv_get(bcfg, full_key, resp_cap)?
                             } catch {

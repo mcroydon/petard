@@ -1,0 +1,485 @@
+/// Direct Blood-to-Blood embeddable Workers runtime (`DirectRuntime`).
+///
+/// Allows a single-binary host (such as `bloodmist`, combining `bloodbal` `pkg/h1`, `petard`,
+/// and `bloodkey` `pkg/store`) to dispatch parsed HTTP requests straight into hardware-isolated
+/// microVMs and direct in-process KV stores with ZERO Unix sockets, ZERO HTTP re-parsing,
+/// and ZERO RESP2/TCP loopback hops.
+namespace daemon
+
+@derive(Show)
+pub struct DirectError {
+    pub detail: str
+}
+
+/// Parsed HTTP request handed directly from an in-process HTTP server (e.g. `bloodbal` `pkg/h1`).
+pub struct DirectRequest {
+    pub method: str
+    pub raw_target: str
+    pub host: str
+    pub headers_block: str
+    pub body: Vec<u8>
+}
+
+/// Structured HTTP response returned directly in memory to the caller (zero socket I/O).
+pub struct DirectResponse {
+    pub status_code: u32
+    pub status_line: str
+    pub content_type: str
+    pub extra_headers: str
+    pub body: Vec<u8>
+    pub content_length: u64
+    pub is_head: bool
+}
+
+/// Pre-warmed in-process Workers runtime owning loaded apps, active hardware VM + snapshot,
+/// host bridge, and live metrics. Must be closed via `DirectRuntime.close(move rt)`.
+pub linear struct DirectRuntime {
+    pub apps: Vec<LoadedApp>
+    priv first_vm_idx: Option<u64>
+    priv hot: Vec<HotVm>
+    pub bridge: petard.HostBridge
+    pub metrics: Metrics
+    pub kv_kind: str
+}
+
+priv fn DirectResponse.simple(code: u32, content_type: str, body: [u8]) -> DirectResponse {
+    let bv = Vec.with_capacity<u8>(body.len())
+    for i in 0u64..body.len() { bv.push(body[i]) }
+    let cl = bv.len()
+    DirectResponse {
+        status_code: code
+        status_line: status_line_for_code(code)
+        content_type: content_type.clone()
+        extra_headers: ""
+        body: move bv
+        content_length: cl
+        is_head: false
+    }
+}
+
+/// Loads all apps from `config`, pre-warms the first compute app's hardware microVM + snapshot,
+/// and returns a ready `DirectRuntime`.
+pub fn DirectRuntime.load(move config: Config, kv_kind_label: str) -> DirectRuntime needs {
+    hv.Sys, std.sys.Fs, std.sys.Clock
+} fails { DirectError } {
+    let specs = Vec.new<AppSpec>()
+    for s in move config.apps {
+        specs.push(move s)
+    }
+    if specs.len() == 0u64 {
+        fail DirectError { detail: "config must declare at least one [[app]]" }
+    }
+
+    let apps = Vec.new<LoadedApp>()
+    let first_vm_idx: Option<u64> = .None
+    for s in move specs {
+        let gpath = match s.kind {
+            .Native => s.image_path.clone()
+            .Lua => if s.image_path != "" { s.image_path.clone() } else { config.lua_guest_path.clone() }
+            .Wasm => if s.image_path != "" { s.image_path.clone() } else { config.wasm_guest_path.clone() }
+            .Static => ""
+        }
+        let gbytes = if s.kind == .Static {
+            Vec.new<u8>()
+        } else {
+            match read_file_vec(gpath, 32u64 * 1024u64 * 1024u64) {
+                .Some(b) => b
+                .None => fail DirectError { detail: "cannot read guest image '${gpath}' for app '${s.name}'" }
+            }
+        }
+        let payload = match s.kind {
+            .Native | .Static => Vec.new<u8>()
+            .Lua => match read_file_vec(s.src_path, 1024u64 * 1024u64) {
+                .Some(b) => b
+                .None => fail DirectError { detail: "cannot read Lua script '${s.src_path}' for app '${s.name}'" }
+            }
+            .Wasm => match read_file_vec(s.src_path, 4u64 * 1024u64 * 1024u64) {
+                .Some(b) => b
+                .None => fail DirectError { detail: "cannot read Wasm module '${s.src_path}' for app '${s.name}'" }
+            }
+        }
+        let pol = s.pol
+        if s.kind == .Wasm {
+            let need_heap = if payload.len() > 32768u64 { 6144u64 * 1024u64 } else { 2560u64 * 1024u64 }
+            let need_max = if payload.len() > 32768u64 { 8192u64 * 1024u64 } else { 4096u64 * 1024u64 }
+            if pol.heap_size < need_heap { pol.heap_size = need_heap }
+            if pol.max_memory_bytes < need_max { pol.max_memory_bytes = need_max }
+        }
+        if s.kind != .Static && first_vm_idx is .None {
+            first_vm_idx = .Some(apps.len())
+        }
+        let ns = "petard:${s.name}:"
+        apps.push(LoadedApp {
+            name: s.name
+            kind: s.kind
+            route_prefix: s.route_prefix
+            host_match: s.host_match
+            guest_image_path: gpath
+            guest_image_bytes: gbytes
+            payload: payload
+            assets_dir: s.assets_dir
+            spa_fallback: s.spa_fallback
+            kv_namespace: ns
+            pol: pol
+            runs: 0u64
+            ok_runs: 0u64
+            fault_runs: 0u64
+        })
+    }
+
+    let hot = Vec.with_capacity<HotVm>(1u64)
+    if first_vm_idx is .Some(vidx) {
+        let loaded = try {
+            load_hot_vm(apps[vidx])?
+        } catch {
+            petard.SandboxError { detail } => {
+                consume_hot_vec(move hot)
+                fail DirectError { detail: "initial VM load failed: ${detail}" }
+            }
+        }
+        hot.push(move loaded)
+    }
+
+    let mapped_kb: u64 = if hot.len() > 0u64 { hot[0u64].sb.plan.total_mapped_bytes / 1024u64 } else { 0u64 }
+    let snap_kb: u64 = if hot.len() > 0u64 { hot[0u64].snap.size_bytes() / 1024u64 } else { 0u64 }
+
+    let bridge = petard.HostBridge.empty()
+    bridge.kv_backend = move config.kv_backend
+    for sec in move config.secrets {
+        bridge.secrets.push(move sec)
+    }
+
+    let metrics = Metrics {
+        start_ns: std.sys.Clock.now()
+        total_runs: 0u64
+        ok_runs: 0u64
+        fault_runs: 0u64
+        timeout_runs: 0u64
+        denied_runs: 0u64
+        total_hypercalls: 0u64
+        sum_total_us: 0u64
+        last_total_us: 0u64
+        max_total_us: 0u64
+        mapped_kb: mapped_kb
+        snap_kb: snap_kb
+        vm_swaps: 0u64
+        recent: Vec.new<RecentRun>()
+    }
+
+    DirectRuntime {
+        apps: move apps
+        first_vm_idx: first_vm_idx
+        hot: move hot
+        bridge: move bridge
+        metrics: move metrics
+        kv_kind: kv_kind_label.clone()
+    }
+}
+
+/// Closes the embedded hardware microVM and frees all hypervisor resources.
+pub fn DirectRuntime.close(move rt: DirectRuntime) needs { hv.Sys } {
+    let DirectRuntime { hot, .. } = move rt
+    consume_hot_vec(move hot)
+}
+
+/// Resolves a jailed static asset file into an in-memory `DirectResponse`.
+priv fn resolve_static_direct(sreq: StaticRequest) -> (bool, DirectResponse) needs { std.sys.Fs } {
+    if sreq.method != "GET" && sreq.method != "HEAD" {
+        return (false, DirectResponse.simple(405u32, "text/plain; charset=utf-8", std.bytes.of_str("method not allowed\n")))
+    }
+    if sreq.root_dir == "" {
+        return (false, DirectResponse.simple(404u32, "text/plain; charset=utf-8", std.bytes.of_str("no assets_dir configured\n")))
+    }
+    let rel = match sanitize_rel_path(sreq.req_path, sreq.route_prefix) {
+        .Some(r) => r
+        .None => return (false, DirectResponse.simple(400u32, "text/plain; charset=utf-8", std.bytes.of_str("invalid path\n")))
+    }
+
+    let max_asset: u64 = 16u64 * 1024u64 * 1024u64
+    let candidates = Vec.new<str>()
+    if rel == "" {
+        candidates.push("index.html")
+    } else if ends_with_ci(rel, "/") {
+        candidates.push("${rel}index.html")
+    } else {
+        candidates.push(rel.clone())
+        candidates.push("${rel}/index.html")
+        candidates.push("${rel}.html")
+        if sreq.spa_fallback && !has_file_extension(rel) {
+            candidates.push("index.html")
+        }
+    }
+
+    let is_head = sreq.method == "HEAD"
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i]
+        let full = join_root(sreq.root_dir, cand)
+        if read_file_vec(full, max_asset) is .Some(data) {
+            let mime = mime_for_path(cand)
+            let is_imm = (sreq.immutable_hint || starts_with(cand, "assets/") || starts_with(cand, "fonts/") || query_has_version(sreq.req_query))
+                && !ends_with_ci(cand, ".html")
+            let cc = if is_imm {
+                "public, max-age=31536000, immutable"
+            } else if ends_with_ci(cand, ".html") {
+                "public, max-age=0, must-revalidate"
+            } else {
+                "public, max-age=300"
+            }
+            let robots = if sreq.noindex { "X-Robots-Tag: noindex\r\n" } else { "" }
+            let hdrs = "Cache-Control: ${cc}\r\nX-Content-Type-Options: nosniff\r\nX-Petard-App: ${sreq.app_name}\r\nX-Petard-Asset: 1\r\n${robots}${sreq.extra_headers}"
+            let cl = data.len()
+            let out_body = if is_head { Vec.new<u8>() } else { move data }
+            return (true, DirectResponse {
+                status_code: 200u32
+                status_line: "200 OK"
+                content_type: mime
+                extra_headers: hdrs
+                body: move out_body
+                content_length: cl
+                is_head: is_head
+            })
+        }
+    }
+
+    let nf_path = join_root(sreq.root_dir, "404.html")
+    if read_file_vec(nf_path, max_asset) is .Some(nf_data) {
+        let hdrs = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Petard-App: ${sreq.app_name}\r\n${sreq.extra_headers}"
+        let cl = nf_data.len()
+        let out_body = if is_head { Vec.new<u8>() } else { move nf_data }
+        return (false, DirectResponse {
+            status_code: 404u32
+            status_line: "404 Not Found"
+            content_type: "text/html; charset=utf-8"
+            extra_headers: hdrs
+            body: move out_body
+            content_length: cl
+            is_head: is_head
+        })
+    }
+    (false, DirectResponse.simple(404u32, "text/plain; charset=utf-8", std.bytes.of_str("not found\n")))
+}
+
+/// Dispatches one parsed HTTP request directly through Petard's in-process hardware microVM
+/// runtime and direct Blood-to-Blood KV hooks (zero Unix/TCP sockets).
+pub fn DirectRuntime.dispatch(
+    mut rt: DirectRuntime
+    req: DirectRequest
+    on_kv_get: (str, u64) -> Option<Vec<u8>>
+    on_kv_set: (str, [u8]) -> bool
+) -> DirectResponse needs {
+    hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random
+} {
+    let (req_path, req_query) = split_target(req.raw_target)
+
+    // Control plane endpoints
+    if req.method == "GET" && req_path == "/health" {
+        let h_json = "{\"ok\":true,\"mode\":\"direct\",\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${rt.apps.len()},\"kv_backend\":\"${rt.kv_kind}\",\"worker_id\":0,\"pool_workers\":1,\"mapped_kb\":${rt.metrics.mapped_kb},\"snap_kb\":${rt.metrics.snap_kb}}\n"
+        return DirectResponse.simple(200u32, "application/json", std.bytes.of_str(h_json))
+    }
+    if req.method == "GET" && req_path == "/v1/metrics" {
+        let m_json = render_metrics_json(rt.metrics, rt.apps, rt.bridge, std.sys.Clock.now(), abi.arch_name(hv.host_arch()), rt.kv_kind, 0u64, 1u64)
+        return DirectResponse.simple(200u32, "application/json", std.bytes.of_str("${m_json}\n"))
+    }
+    if req.method == "GET" && req_path == "/v1/apps" {
+        let a_json = render_apps_json(rt.apps)
+        return DirectResponse.simple(200u32, "application/json", std.bytes.of_str("${a_json}\n"))
+    }
+    if req.method == "POST" && req_path == "/v1/snapshot/reset" {
+        rt.bridge.kv = Map.new<str, Vec<u8>>()
+        let ok_r = if rt.hot.len() > 0u64 {
+            try { rt.hot[0u64].sb.restore(rt.hot[0u64].snap)?; true } catch { petard.SandboxError { .. } => false }
+        } else {
+            true
+        }
+        return DirectResponse.simple(200u32, "application/json", std.bytes.of_str("{\"ok\":${ok_r},\"reset\":true}\n"))
+    }
+
+    // Route resolution
+    let target_idx: Option<u64> = .None
+    let response_mode: u32 = 0u32
+    if req.method == "POST" && (req.raw_target == "/v1/run" || req.raw_target == "/v1/run?raw=1") {
+        target_idx = rt.first_vm_idx
+        response_mode = if req.raw_target == "/v1/run?raw=1" { 1u32 } else { 0u32 }
+    } else if req.method == "POST" && parse_app_run_target(req.raw_target) is .Some((aname, is_raw)) {
+        for k in 0u64..rt.apps.len() {
+            if rt.apps[k].name == aname {
+                target_idx = .Some(k)
+                response_mode = if is_raw { 1u32 } else { 0u32 }
+                break
+            }
+        }
+    } else if match_app_route(rt.apps, req.host, req_path) is .Some(idx) {
+        target_idx = .Some(idx)
+        response_mode = 2u32
+    }
+
+    let .Some(idx) = target_idx else {
+        return DirectResponse.simple(404u32, "application/json", std.bytes.of_str("{\"error\":\"not_found\"}\n"))
+    }
+
+    if rt.apps[idx].kind == .Static {
+        let (ok_st, resp) = resolve_static_direct(StaticRequest {
+            method: req.method.clone()
+            root_dir: rt.apps[idx].assets_dir.clone()
+            req_path: req_path.clone()
+            req_query: req_query.clone()
+            route_prefix: rt.apps[idx].route_prefix.clone()
+            app_name: rt.apps[idx].name.clone()
+            extra_headers: ""
+            spa_fallback: rt.apps[idx].spa_fallback
+            immutable_hint: false
+            noindex: false
+        })
+        rt.apps[idx].runs = rt.apps[idx].runs + 1u64
+        if ok_st { rt.apps[idx].ok_runs = rt.apps[idx].ok_runs + 1u64 }
+        return resp
+    }
+
+    let t0 = std.sys.Clock.now()
+    let need_swap = if rt.hot.len() > 0u64 {
+        rt.hot[0u64].guest_image_path != rt.apps[idx].guest_image_path
+    } else {
+        true
+    }
+    let vm_ready = if need_swap {
+        clear_hot_vec(mut rt.hot)
+        try {
+            let loaded_vm = load_hot_vm(rt.apps[idx])?
+            rt.metrics.vm_swaps = rt.metrics.vm_swaps + 1u64
+            rt.metrics.mapped_kb = loaded_vm.sb.plan.total_mapped_bytes / 1024u64
+            rt.metrics.snap_kb = loaded_vm.snap.size_bytes() / 1024u64
+            rt.hot.push(move loaded_vm)
+            true
+        } catch {
+            petard.SandboxError { .. } => false
+        }
+    } else {
+        try { rt.hot[0u64].sb.restore(rt.hot[0u64].snap)?; true } catch { petard.SandboxError { .. } => false }
+    }
+    let t1 = std.sys.Clock.now()
+
+    if !vm_ready {
+        return DirectResponse.simple(500u32, "application/json", std.bytes.of_str("{\"ok\":false,\"status\":\"restore_failed\"}\n"))
+    }
+
+    let guest_input: Vec<u8> = match rt.apps[idx].kind {
+        .Native => {
+            let v = Vec.with_capacity<u8>(req.body.len())
+            for bi in 0u64..req.body.len() { v.push(req.body[bi]) }
+            v
+        }
+        .Static => Vec.new<u8>()
+        .Lua => build_worker_envelope(rt.apps[idx].payload, WorkerRequest { method: req.method.clone(), host: req.host.clone(), path: req_path.clone(), query: req_query.clone(), headers_block: req.headers_block.clone() }, req.body)
+        .Wasm => build_worker_envelope(rt.apps[idx].payload, WorkerRequest { method: req.method.clone(), host: req.host.clone(), path: req_path.clone(), query: req_query.clone(), headers_block: req.headers_block.clone() }, req.body)
+    }
+
+    rt.bridge.kv_namespace = rt.apps[idx].kv_namespace.clone()
+    rt.hot[0u64].sb.pol = clone_policy(rt.apps[idx].pol)
+    let run_res: Option<petard.RunResult> = try {
+        .Some(rt.hot[0u64].sb.run_with_kv(guest_input, mut rt.bridge, on_kv_get, on_kv_set)?)
+    } catch {
+        petard.SandboxError { .. } => .None
+    }
+
+    let .Some(res) = run_res else {
+        return DirectResponse.simple(500u32, "application/json", std.bytes.of_str("{\"ok\":false,\"status\":\"runtime_error\"}\n"))
+    }
+
+    let restore_us = (t1 - t0) / 1000u64
+    let run_us = res.elapsed_ns / 1000u64
+    let total_us = restore_us + run_us
+    let ok = res.status.is_ok()
+    let lbl = res.status.label()
+
+    rt.apps[idx].runs = rt.apps[idx].runs + 1u64
+    if ok { rt.apps[idx].ok_runs = rt.apps[idx].ok_runs + 1u64 }
+    else { rt.apps[idx].fault_runs = rt.apps[idx].fault_runs + 1u64 }
+
+    rt.metrics.total_runs = rt.metrics.total_runs + 1u64
+    rt.metrics.total_hypercalls = rt.metrics.total_hypercalls + res.hypercalls
+    rt.metrics.sum_total_us = rt.metrics.sum_total_us + total_us
+    rt.metrics.last_total_us = total_us
+    if total_us > rt.metrics.max_total_us { rt.metrics.max_total_us = total_us }
+    if ok {
+        rt.metrics.ok_runs = rt.metrics.ok_runs + 1u64
+    } else {
+        match res.status {
+            .Timeout => { rt.metrics.timeout_runs = rt.metrics.timeout_runs + 1u64 }
+            .UnauthorizedHostCall { .. } => { rt.metrics.denied_runs = rt.metrics.denied_runs + 1u64 }
+            _ => { rt.metrics.fault_runs = rt.metrics.fault_runs + 1u64 }
+        }
+    }
+
+    if response_mode == 2u32 {
+        let meta_hdrs = "X-Petard-App: ${rt.apps[idx].name}\r\nX-Petard-Restore-Us: ${restore_us}\r\nX-Petard-Run-Us: ${run_us}\r\nX-Petard-Status: ${lbl}\r\nX-Bloodmist-Mode: direct\r\n"
+        if !ok {
+            let cl = res.output.len()
+            return DirectResponse {
+                status_code: 500u32
+                status_line: "500 Internal Server Error"
+                content_type: "text/plain; charset=utf-8"
+                extra_headers: meta_hdrs
+                body: move res.output
+                content_length: cl
+                is_head: false
+            }
+        }
+        match parse_worker_output(res.output) {
+            .Raw => {
+                let cl = res.output.len()
+                let is_head = req.method == "HEAD"
+                let out_body = if is_head { Vec.new<u8>() } else { move res.output }
+                DirectResponse {
+                    status_code: 200u32
+                    status_line: "200 OK"
+                    content_type: "text/plain; charset=utf-8"
+                    extra_headers: meta_hdrs
+                    body: move out_body
+                    content_length: cl
+                    is_head: is_head
+                }
+            }
+            .Http { status_code, content_type, extra_headers, body_offset } => {
+                let ct = if content_type != "" { content_type } else { "text/plain; charset=utf-8" }
+                let is_head = req.method == "HEAD"
+                let blen = if body_offset <= res.output.len() { res.output.len() - body_offset } else { 0u64 }
+                let out_body = Vec.with_capacity<u8>(if is_head { 0u64 } else { blen })
+                if !is_head && body_offset < res.output.len() {
+                    for bi in body_offset..res.output.len() { out_body.push(res.output[bi]) }
+                }
+                DirectResponse {
+                    status_code: status_code
+                    status_line: status_line_for_code(status_code)
+                    content_type: ct
+                    extra_headers: "${extra_headers}${meta_hdrs}"
+                    body: move out_body
+                    content_length: blen
+                    is_head: is_head
+                }
+            }
+            .Asset { immutable, noindex, extra_headers } => {
+                let (_, sresp) = resolve_static_direct(StaticRequest {
+                    method: req.method.clone()
+                    root_dir: rt.apps[idx].assets_dir.clone()
+                    req_path: req_path.clone()
+                    req_query: req_query.clone()
+                    route_prefix: rt.apps[idx].route_prefix.clone()
+                    app_name: rt.apps[idx].name.clone()
+                    extra_headers: "${extra_headers}${meta_hdrs}"
+                    spa_fallback: rt.apps[idx].spa_fallback
+                    immutable_hint: immutable
+                    noindex: noindex
+                })
+                sresp
+            }
+        }
+    } else if response_mode == 1u32 {
+        let code = if ok { 200u32 } else { 422u32 }
+        DirectResponse.simple(code, "application/octet-stream", res.output)
+    } else {
+        let out_s = bytes_lossy(res.output)
+        let log_s = bytes_lossy(res.logs)
+        let resp_json = "{\"ok\":${ok},\"app\":\"${json_esc(rt.apps[idx].name)}\",\"status\":\"${json_esc(lbl)}\",\"output\":\"${json_esc(out_s)}\",\"logs\":\"${json_esc(log_s)}\",\"hypercalls\":${res.hypercalls},\"restore_us\":${restore_us},\"run_us\":${run_us}}\n"
+        DirectResponse.simple(200u32, "application/json", std.bytes.of_str(resp_json))
+    }
+}
