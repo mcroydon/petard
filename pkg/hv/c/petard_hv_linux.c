@@ -237,11 +237,12 @@ uint64_t petard_hv_create(int32_t *out_err) {
         petard_hv_destroy((uint64_t)(uintptr_t)vm);
         return 0;
     }
-    /* 3-entry GDT at TRAP_GPA + 0x400 (required when CPU loads CS=0x08 on #PF IDT delivery!) */
+    /* 3-entry GDT at TRAP_GPA + 0x400 (required when CPU loads CS=0x08 on #PF IDT delivery!).
+     * Pre-set the Accessed bit (0x9B / 0x93) so CPU never tries to write to this R-X page under CR0.WP=1! */
     uint64_t *gdt = (uint64_t *)(vm->trap_host + 0x400);
     gdt[0] = 0x0000000000000000ULL; /* 0x00: null */
-    gdt[1] = 0x00AF9A000000FFFFULL; /* 0x08: 64-bit kernel code (L=1, P=1, DPL=0) */
-    gdt[2] = 0x00CF92000000FFFFULL; /* 0x10: kernel data (P=1, DPL=0, W=1) */
+    gdt[1] = 0x00AF9B000000FFFFULL; /* 0x08: 64-bit kernel code (L=1, P=1, DPL=0, A=1) */
+    gdt[2] = 0x00CF93000000FFFFULL; /* 0x10: kernel data (P=1, DPL=0, W=1, A=1) */
 
     uint64_t pf_stub_va = PETARD_TRAP_GPA + 0x800ULL;
     uint8_t *idt14 = vm->trap_host + (14u * 16u);
