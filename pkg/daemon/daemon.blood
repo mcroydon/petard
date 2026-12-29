@@ -50,6 +50,8 @@ pub fn clone_policy(p: policy.SandboxPolicy) -> policy.SandboxPolicy {
         allow_clock: p.allow_clock
         allow_random: p.allow_random
         allow_kv: p.allow_kv
+        allow_r2: p.allow_r2
+        allow_sql: p.allow_sql
         allow_http: p.allow_http
         allowed_http_hosts: hosts
     }
@@ -356,7 +358,7 @@ priv fn render_metrics_json(
     let avg_us = if m.total_runs > 0u64 { m.sum_total_us / m.total_runs } else { 0u64 }
     let primary_img = if apps.len() > 0u64 { apps[0u64].guest_image_path } else { "" }
     let out = std.bytes.Bytes.with_capacity(1024u64)
-    let top = "{\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${arch_str}\",\"image\":\"${json_esc(primary_img)}\",\"apps_count\":${apps.len()},\"kv_backend\":\"${kv_kind}\",\"worker_id\":${worker_id},\"pool_workers\":${pool_workers},\"uptime_ms\":${uptime_ms},\"mapped_kb\":${m.mapped_kb},\"snap_kb\":${m.snap_kb},\"vm_swaps\":${m.vm_swaps},\"total_runs\":${m.total_runs},\"ok_runs\":${m.ok_runs},\"fault_runs\":${m.fault_runs},\"timeout_runs\":${m.timeout_runs},\"denied_runs\":${m.denied_runs},\"total_hypercalls\":${m.total_hypercalls},\"avg_us\":${avg_us},\"last_us\":${m.last_total_us},\"max_us\":${m.max_total_us},\"kv_ops\":${bridge.kv_ops},\"http_calls\":${bridge.http_calls},\"http_denied\":${bridge.http_denied},\"recent\":["
+    let top = "{\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${arch_str}\",\"image\":\"${json_esc(primary_img)}\",\"apps_count\":${apps.len()},\"kv_backend\":\"${kv_kind}\",\"worker_id\":${worker_id},\"pool_workers\":${pool_workers},\"uptime_ms\":${uptime_ms},\"mapped_kb\":${m.mapped_kb},\"snap_kb\":${m.snap_kb},\"vm_swaps\":${m.vm_swaps},\"total_runs\":${m.total_runs},\"ok_runs\":${m.ok_runs},\"fault_runs\":${m.fault_runs},\"timeout_runs\":${m.timeout_runs},\"denied_runs\":${m.denied_runs},\"total_hypercalls\":${m.total_hypercalls},\"avg_us\":${avg_us},\"last_us\":${m.last_total_us},\"max_us\":${m.max_total_us},\"kv_ops\":${bridge.kv_ops},\"r2_ops\":${bridge.r2_ops},\"sql_ops\":${bridge.sql_ops},\"http_calls\":${bridge.http_calls},\"http_denied\":${bridge.http_denied},\"recent\":["
     out.push_bytes(std.bytes.of_str(top))
     for i in 0u64..m.recent.len() {
         let r = m.recent[i]

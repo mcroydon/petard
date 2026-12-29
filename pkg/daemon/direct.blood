@@ -269,6 +269,31 @@ pub fn DirectRuntime.dispatch(
 ) -> DirectResponse needs {
     hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random
 } {
+    rt.dispatch_with_storage(
+        req,
+        on_kv_get,
+        on_kv_set,
+        { _b, _k, _c => .None },
+        { _b, _k, _v => false },
+        { _b, _k => false },
+        { _d, _q, _c => .None },
+    )
+}
+
+/// Dispatches one parsed HTTP request with full direct in-process Blood-to-Blood storage hooks
+/// for `bloodkey` KV, `b4` R2 objects, and `bloodrow` SQLite 3 queries.
+pub fn DirectRuntime.dispatch_with_storage(
+    mut rt: DirectRuntime
+    req: DirectRequest
+    on_kv_get: (str, u64) -> Option<Vec<u8>>
+    on_kv_set: (str, [u8]) -> bool
+    on_r2_get: (str, str, u64) -> Option<Vec<u8>>
+    on_r2_put: (str, str, [u8]) -> bool
+    on_r2_del: (str, str) -> bool
+    on_sql_query: (str, str, u64) -> Option<Vec<u8>>
+) -> DirectResponse needs {
+    hv.Sys, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random
+} {
     let (req_path, req_query) = split_target(req.raw_target)
 
     // Control plane endpoints
@@ -376,7 +401,7 @@ pub fn DirectRuntime.dispatch(
     rt.bridge.kv_namespace = rt.apps[idx].kv_namespace.clone()
     rt.hot[0u64].sb.pol = clone_policy(rt.apps[idx].pol)
     let run_res: Option<petard.RunResult> = try {
-        .Some(rt.hot[0u64].sb.run_with_kv(guest_input, mut rt.bridge, on_kv_get, on_kv_set)?)
+        .Some(rt.hot[0u64].sb.run_with_storage(guest_input, mut rt.bridge, on_kv_get, on_kv_set, on_r2_get, on_r2_put, on_r2_del, on_sql_query)?)
     } catch {
         petard.SandboxError { .. } => .None
     }

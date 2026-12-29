@@ -1,7 +1,7 @@
 /// Petard Guest/Host Hypercall ABI, canonical memory layout constants, and VM exit reasons.
 namespace abi
 
-pub const PETARD_VERSION: str = "0.3.2"
+pub const PETARD_VERSION: str = "0.3.3"
 pub const ABI_VERSION: u32 = 1u32
 pub const HYPERCALL_IMM: u16 = 0x051Bu16
 
@@ -33,6 +33,10 @@ pub const HOST_FN_RANDOM_BYTES: u64 = 2u64
 pub const HOST_FN_KV_GET: u64 = 3u64
 pub const HOST_FN_KV_SET: u64 = 4u64
 pub const HOST_FN_HTTP_FETCH: u64 = 5u64
+pub const HOST_FN_R2_GET: u64 = 6u64
+pub const HOST_FN_R2_PUT: u64 = 7u64
+pub const HOST_FN_R2_DEL: u64 = 8u64
+pub const HOST_FN_SQL_QUERY: u64 = 9u64
 
 // Guest memory region permission bits (matching petard_hv.h)
 pub const MEM_READ: u32 = 1u32

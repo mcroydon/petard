@@ -33,6 +33,10 @@
 #define PETARD_FN_KV_GET       3ULL
 #define PETARD_FN_KV_SET       4ULL
 #define PETARD_FN_HTTP_FETCH   5ULL
+#define PETARD_FN_R2_GET       6ULL
+#define PETARD_FN_R2_PUT       7ULL
+#define PETARD_FN_R2_DEL       8ULL
+#define PETARD_FN_SQL_QUERY    9ULL
 
 typedef struct {
     uint64_t magic;

@@ -12,6 +12,8 @@ pub struct SandboxPolicy {
     pub allow_clock: bool
     pub allow_random: bool
     pub allow_kv: bool
+    pub allow_r2: bool
+    pub allow_sql: bool
     pub allow_http: bool
     pub allowed_http_hosts: Vec<str>
 }
@@ -30,6 +32,8 @@ pub fn SandboxPolicy.default_strict() -> SandboxPolicy {
         allow_clock: false
         allow_random: false
         allow_kv: false
+        allow_r2: false
+        allow_sql: false
         allow_http: false
         allowed_http_hosts: Vec.new<str>()
     }
@@ -39,6 +43,8 @@ pub fn SandboxPolicy.is_host_fn_allowed(p: SandboxPolicy, fn_id: u64) -> bool {
     if fn_id == abi.HOST_FN_CLOCK_NS { p.allow_clock }
     else if fn_id == abi.HOST_FN_RANDOM_BYTES { p.allow_random }
     else if fn_id == abi.HOST_FN_KV_GET || fn_id == abi.HOST_FN_KV_SET { p.allow_kv }
+    else if fn_id == abi.HOST_FN_R2_GET || fn_id == abi.HOST_FN_R2_PUT || fn_id == abi.HOST_FN_R2_DEL { p.allow_r2 }
+    else if fn_id == abi.HOST_FN_SQL_QUERY { p.allow_sql }
     else if fn_id == abi.HOST_FN_HTTP_FETCH { p.allow_http }
     else { false }
 }

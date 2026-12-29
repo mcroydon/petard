@@ -155,6 +155,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
             } else if key == "allow_clock" { cur_pol.allow_clock = (val == "true") }
             else if key == "allow_random" { cur_pol.allow_random = (val == "true") }
             else if key == "allow_kv" { cur_pol.allow_kv = (val == "true") }
+            else if key == "allow_r2" { cur_pol.allow_r2 = (val == "true") }
+            else if key == "allow_sql" { cur_pol.allow_sql = (val == "true") }
             else if key == "allow_http_host" {
                 cur_pol.allow_http = true
                 cur_pol.allowed_http_hosts.push(move val)

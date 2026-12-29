@@ -13,6 +13,8 @@ kind = "lua"
 route = "/hits"
 src = "examples/workers/counter.lua"
 allow_kv = true
+allow_r2 = true
+allow_sql = true
 
 [[app]]
 name = "sha"
@@ -30,6 +32,10 @@ image = "target/guests/sha256.bin"
     assert cfg.apps[0u64].kind == .Lua
     assert cfg.apps[0u64].route_prefix == "/hits"
     assert cfg.apps[0u64].pol.allow_kv
+    assert cfg.apps[0u64].pol.allow_r2
+    assert cfg.apps[0u64].pol.allow_sql
+    assert !cfg.apps[1u64].pol.allow_r2
+    assert !cfg.apps[1u64].pol.allow_sql
     assert cfg.apps[0u64].pol.timeout_ms == 150u64
     assert cfg.apps[1u64].name == "sha"
     assert cfg.apps[1u64].kind == .Native

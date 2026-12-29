@@ -540,6 +540,58 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
         if (n == ~0ULL) return v_nil();
         return v_str(buf, (uint32_t)n);
     }
+    if (s_eq(name, nlen, "r2_put") && nargs >= 3) {
+        Val b = to_str_val(args[0]);
+        Val k = to_str_val(args[1]);
+        Val v = to_str_val(args[2]);
+        uint8_t *req = (uint8_t *)halloc(8 + b.slen + k.slen + v.slen);
+        req[0] = (uint8_t)(b.slen & 0xff); req[1] = (uint8_t)((b.slen >> 8) & 0xff);
+        req[2] = (uint8_t)((b.slen >> 16) & 0xff); req[3] = (uint8_t)((b.slen >> 24) & 0xff);
+        req[4] = (uint8_t)(k.slen & 0xff); req[5] = (uint8_t)((k.slen >> 8) & 0xff);
+        req[6] = (uint8_t)((k.slen >> 16) & 0xff); req[7] = (uint8_t)((k.slen >> 24) & 0xff);
+        for (uint32_t i = 0; i < b.slen; i++) req[8 + i] = (uint8_t)b.str[i];
+        for (uint32_t i = 0; i < k.slen; i++) req[8 + b.slen + i] = (uint8_t)k.str[i];
+        for (uint32_t i = 0; i < v.slen; i++) req[8 + b.slen + k.slen + i] = (uint8_t)v.str[i];
+        uint64_t rc = petard_host_call(PETARD_FN_R2_PUT, req, 8 + b.slen + k.slen + v.slen, 0, 0).r0;
+        return v_bool(rc == 0);
+    }
+    if (s_eq(name, nlen, "r2_get") && nargs >= 2) {
+        Val b = to_str_val(args[0]);
+        Val k = to_str_val(args[1]);
+        uint8_t *req = (uint8_t *)halloc(4 + b.slen + k.slen);
+        req[0] = (uint8_t)(b.slen & 0xff); req[1] = (uint8_t)((b.slen >> 8) & 0xff);
+        req[2] = (uint8_t)((b.slen >> 16) & 0xff); req[3] = (uint8_t)((b.slen >> 24) & 0xff);
+        for (uint32_t i = 0; i < b.slen; i++) req[4 + i] = (uint8_t)b.str[i];
+        for (uint32_t i = 0; i < k.slen; i++) req[4 + b.slen + i] = (uint8_t)k.str[i];
+        char *buf = (char *)halloc(4096);
+        uint64_t n = petard_host_call(PETARD_FN_R2_GET, req, 4 + b.slen + k.slen, buf, 4096).r0;
+        if (n == ~0ULL) return v_nil();
+        return v_str(buf, (uint32_t)n);
+    }
+    if (s_eq(name, nlen, "r2_del") && nargs >= 2) {
+        Val b = to_str_val(args[0]);
+        Val k = to_str_val(args[1]);
+        uint8_t *req = (uint8_t *)halloc(4 + b.slen + k.slen);
+        req[0] = (uint8_t)(b.slen & 0xff); req[1] = (uint8_t)((b.slen >> 8) & 0xff);
+        req[2] = (uint8_t)((b.slen >> 16) & 0xff); req[3] = (uint8_t)((b.slen >> 24) & 0xff);
+        for (uint32_t i = 0; i < b.slen; i++) req[4 + i] = (uint8_t)b.str[i];
+        for (uint32_t i = 0; i < k.slen; i++) req[4 + b.slen + i] = (uint8_t)k.str[i];
+        uint64_t rc = petard_host_call(PETARD_FN_R2_DEL, req, 4 + b.slen + k.slen, 0, 0).r0;
+        return v_bool(rc == 0);
+    }
+    if (s_eq(name, nlen, "sql_query") && nargs >= 2) {
+        Val d = to_str_val(args[0]);
+        Val q = to_str_val(args[1]);
+        uint8_t *req = (uint8_t *)halloc(4 + d.slen + q.slen);
+        req[0] = (uint8_t)(d.slen & 0xff); req[1] = (uint8_t)((d.slen >> 8) & 0xff);
+        req[2] = (uint8_t)((d.slen >> 16) & 0xff); req[3] = (uint8_t)((d.slen >> 24) & 0xff);
+        for (uint32_t i = 0; i < d.slen; i++) req[4 + i] = (uint8_t)d.str[i];
+        for (uint32_t i = 0; i < q.slen; i++) req[4 + d.slen + i] = (uint8_t)q.str[i];
+        char *buf = (char *)halloc(4096);
+        uint64_t n = petard_host_call(PETARD_FN_SQL_QUERY, req, 4 + d.slen + q.slen, buf, 4096).r0;
+        if (n == ~0ULL) return v_nil();
+        return v_str(buf, (uint32_t)n);
+    }
     for (uint32_t i = 0; i < g_nfuncs; i++) {
         if (s_eq2(g_funcs[i].name, g_funcs[i].nlen, name, nlen)) {
             Func *f = &g_funcs[i];

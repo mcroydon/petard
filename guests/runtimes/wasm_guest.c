@@ -233,7 +233,11 @@ enum {
     IMP_PETARD_KV_GET,
     IMP_PETARD_KV_SET,
     IMP_PETARD_HTTP_GET,
-    IMP_PETARD_CLOCK_NS
+    IMP_PETARD_CLOCK_NS,
+    IMP_PETARD_R2_GET,
+    IMP_PETARD_R2_PUT,
+    IMP_PETARD_R2_DEL,
+    IMP_PETARD_SQL_QUERY
 };
 
 static WType g_types[256];
@@ -522,6 +526,78 @@ static void exec_func(uint32_t fidx) {
             uint64_t ts = 0;
             petard_host_call(PETARD_FN_CLOCK_NS, 0, 0, &ts, 8);
             push((int64_t)ts);
+        } else if (kind == IMP_PETARD_R2_GET) {
+            uint32_t vcap = (uint32_t)pop(), vptr = (uint32_t)pop();
+            uint32_t klen = (uint32_t)pop(), kptr = (uint32_t)pop();
+            uint32_t blen = (uint32_t)pop(), bptr = (uint32_t)pop();
+            if (bptr > g_mem_size || blen > g_mem_size - bptr || kptr > g_mem_size || klen > g_mem_size - kptr || vptr > g_mem_size || vcap > g_mem_size - vptr || blen + klen > 2044) {
+                push(-1);
+            } else {
+                uint8_t req[2048];
+                req[0] = (uint8_t)(blen & 0xff);
+                req[1] = (uint8_t)((blen >> 8) & 0xff);
+                req[2] = (uint8_t)((blen >> 16) & 0xff);
+                req[3] = (uint8_t)((blen >> 24) & 0xff);
+                for (uint32_t i = 0; i < blen; i++) req[4 + i] = g_mem[bptr + i];
+                for (uint32_t i = 0; i < klen; i++) req[4 + blen + i] = g_mem[kptr + i];
+                uint64_t n = petard_host_call(PETARD_FN_R2_GET, req, 4 + blen + klen, g_mem + vptr, vcap).r0;
+                push(n == ~0ULL ? -1 : (int64_t)n);
+            }
+        } else if (kind == IMP_PETARD_R2_PUT) {
+            uint32_t vlen = (uint32_t)pop(), vptr = (uint32_t)pop();
+            uint32_t klen = (uint32_t)pop(), kptr = (uint32_t)pop();
+            uint32_t blen = (uint32_t)pop(), bptr = (uint32_t)pop();
+            if (bptr > g_mem_size || blen > g_mem_size - bptr || kptr > g_mem_size || klen > g_mem_size - kptr || vptr > g_mem_size || vlen > g_mem_size - vptr || blen + klen + vlen > 4088) {
+                push(-1);
+            } else {
+                uint8_t req[4096];
+                req[0] = (uint8_t)(blen & 0xff);
+                req[1] = (uint8_t)((blen >> 8) & 0xff);
+                req[2] = (uint8_t)((blen >> 16) & 0xff);
+                req[3] = (uint8_t)((blen >> 24) & 0xff);
+                req[4] = (uint8_t)(klen & 0xff);
+                req[5] = (uint8_t)((klen >> 8) & 0xff);
+                req[6] = (uint8_t)((klen >> 16) & 0xff);
+                req[7] = (uint8_t)((klen >> 24) & 0xff);
+                for (uint32_t i = 0; i < blen; i++) req[8 + i] = g_mem[bptr + i];
+                for (uint32_t i = 0; i < klen; i++) req[8 + blen + i] = g_mem[kptr + i];
+                for (uint32_t i = 0; i < vlen; i++) req[8 + blen + klen + i] = g_mem[vptr + i];
+                uint64_t rc = petard_host_call(PETARD_FN_R2_PUT, req, 8 + blen + klen + vlen, 0, 0).r0;
+                push((int64_t)rc);
+            }
+        } else if (kind == IMP_PETARD_R2_DEL) {
+            uint32_t klen = (uint32_t)pop(), kptr = (uint32_t)pop();
+            uint32_t blen = (uint32_t)pop(), bptr = (uint32_t)pop();
+            if (bptr > g_mem_size || blen > g_mem_size - bptr || kptr > g_mem_size || klen > g_mem_size - kptr || blen + klen > 2044) {
+                push(-1);
+            } else {
+                uint8_t req[2048];
+                req[0] = (uint8_t)(blen & 0xff);
+                req[1] = (uint8_t)((blen >> 8) & 0xff);
+                req[2] = (uint8_t)((blen >> 16) & 0xff);
+                req[3] = (uint8_t)((blen >> 24) & 0xff);
+                for (uint32_t i = 0; i < blen; i++) req[4 + i] = g_mem[bptr + i];
+                for (uint32_t i = 0; i < klen; i++) req[4 + blen + i] = g_mem[kptr + i];
+                uint64_t rc = petard_host_call(PETARD_FN_R2_DEL, req, 4 + blen + klen, 0, 0).r0;
+                push((int64_t)rc);
+            }
+        } else if (kind == IMP_PETARD_SQL_QUERY) {
+            uint32_t rcap = (uint32_t)pop(), rptr = (uint32_t)pop();
+            uint32_t qlen = (uint32_t)pop(), qptr = (uint32_t)pop();
+            uint32_t dlen = (uint32_t)pop(), dptr = (uint32_t)pop();
+            if (dptr > g_mem_size || dlen > g_mem_size - dptr || qptr > g_mem_size || qlen > g_mem_size - qptr || rptr > g_mem_size || rcap > g_mem_size - rptr || dlen + qlen > 4092) {
+                push(-1);
+            } else {
+                uint8_t req[4096];
+                req[0] = (uint8_t)(dlen & 0xff);
+                req[1] = (uint8_t)((dlen >> 8) & 0xff);
+                req[2] = (uint8_t)((dlen >> 16) & 0xff);
+                req[3] = (uint8_t)((dlen >> 24) & 0xff);
+                for (uint32_t i = 0; i < dlen; i++) req[4 + i] = g_mem[dptr + i];
+                for (uint32_t i = 0; i < qlen; i++) req[4 + dlen + i] = g_mem[qptr + i];
+                uint64_t n = petard_host_call(PETARD_FN_SQL_QUERY, req, 4 + dlen + qlen, g_mem + rptr, rcap).r0;
+                push(n == ~0ULL ? -1 : (int64_t)n);
+            }
         } else {
             for (uint32_t p = 0; p < wt->nparams; p++) (void)pop();
             for (uint32_t r = 0; r < wt->nresults; r++) push(0);
@@ -1184,6 +1260,10 @@ void petard_entry(const petard_boot_info_t *boot) {
                     else if (name_eq(np, nl, "petard_kv_set")) imp = IMP_PETARD_KV_SET;
                     else if (name_eq(np, nl, "petard_http_get")) imp = IMP_PETARD_HTTP_GET;
                     else if (name_eq(np, nl, "petard_clock_ns")) imp = IMP_PETARD_CLOCK_NS;
+                    else if (name_eq(np, nl, "petard_r2_get")) imp = IMP_PETARD_R2_GET;
+                    else if (name_eq(np, nl, "petard_r2_put")) imp = IMP_PETARD_R2_PUT;
+                    else if (name_eq(np, nl, "petard_r2_del")) imp = IMP_PETARD_R2_DEL;
+                    else if (name_eq(np, nl, "petard_sql_query")) imp = IMP_PETARD_SQL_QUERY;
                     g_imports[g_nimports] = imp;
                     g_imp_types[g_nimports] = ti;
                     g_nimports++;

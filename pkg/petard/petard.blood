@@ -47,6 +47,8 @@ pub struct HostBridge {
     pub kv_namespace: str
     pub secrets: Vec<SecretHeader>
     pub kv_ops: u64
+    pub r2_ops: u64
+    pub sql_ops: u64
     pub http_calls: u64
     pub http_denied: u64
 }
@@ -58,6 +60,8 @@ pub fn HostBridge.empty() -> HostBridge {
         kv_namespace: ""
         secrets: Vec.new<SecretHeader>()
         kv_ops: 0u64
+        r2_ops: 0u64
+        sql_ops: 0u64
         http_calls: 0u64
         http_denied: 0u64
     }
@@ -467,7 +471,19 @@ pub fn Sandbox.run_with_bridge(
     input: [u8]
     mut bridge: HostBridge
 ) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
-    run_core(sb, input, mut bridge, false, { _k, _c => .None }, { _k, _v => false })?
+    run_core(
+        sb,
+        input,
+        mut bridge,
+        false,
+        { _k, _c => .None },
+        { _k, _v => false },
+        false,
+        { _b, _k, _c => .None },
+        { _b, _k, _v => false },
+        { _b, _k => false },
+        { _d, _q, _c => .None },
+    )?
 }
 
 /// Execute the guest with direct in-process Blood-to-Blood KV hooks (e.g. embedded `bloodkey`
@@ -479,7 +495,35 @@ pub fn Sandbox.run_with_kv(
     on_kv_get: (str, u64) -> Option<Vec<u8>>
     on_kv_set: (str, [u8]) -> bool
 ) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
-    run_core(sb, input, mut bridge, true, on_kv_get, on_kv_set)?
+    run_core(
+        sb,
+        input,
+        mut bridge,
+        true,
+        on_kv_get,
+        on_kv_set,
+        false,
+        { _b, _k, _c => .None },
+        { _b, _k, _v => false },
+        { _b, _k => false },
+        { _d, _q, _c => .None },
+    )?
+}
+
+/// Execute the guest with direct in-process Blood-to-Blood KV (`bloodkey`), R2 (`b4`), and
+/// SQL (`bloodrow`) hooks — zero sockets, zero HTTP/RESP serialization!
+pub fn Sandbox.run_with_storage(
+    sb: Sandbox
+    input: [u8]
+    mut bridge: HostBridge
+    on_kv_get: (str, u64) -> Option<Vec<u8>>
+    on_kv_set: (str, [u8]) -> bool
+    on_r2_get: (str, str, u64) -> Option<Vec<u8>>
+    on_r2_put: (str, str, [u8]) -> bool
+    on_r2_del: (str, str) -> bool
+    on_sql_query: (str, str, u64) -> Option<Vec<u8>>
+) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
+    run_core(sb, input, mut bridge, true, on_kv_get, on_kv_set, true, on_r2_get, on_r2_put, on_r2_del, on_sql_query)?
 }
 
 priv fn run_core(
@@ -489,6 +533,11 @@ priv fn run_core(
     use_kv_hooks: bool
     on_kv_get: (str, u64) -> Option<Vec<u8>>
     on_kv_set: (str, [u8]) -> bool
+    use_storage_hooks: bool
+    on_r2_get: (str, str, u64) -> Option<Vec<u8>>
+    on_r2_put: (str, str, [u8]) -> bool
+    on_r2_del: (str, str) -> bool
+    on_sql_query: (str, str, u64) -> Option<Vec<u8>>
 ) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
     write_boot_info(sb.vm, sb.plan, input.len())?
 
@@ -903,6 +952,100 @@ priv fn run_core(
                             try { sb.vm.mem_write(resp_gpa, resp[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
                         }
                         try { sb.vm.set_ret(n, resp.len())? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                    } else if fn_id == abi.HOST_FN_R2_GET {
+                        // req = [bucket_len: u32 LE][bucket bytes][key bytes]
+                        let req_buf = Vec.with_capacity<u8>(req_len)
+                        for _ in 0u64..req_len { req_buf.push(0u8) }
+                        if req_len > 0u64 {
+                            try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        let found_len: u64 = 18_446_744_073_709_551_615u64
+                        if use_storage_hooks && req_len >= 4u64 {
+                            let blen = req_buf[0u64].to_u64() | (req_buf[1u64].to_u64() << 8u64) | (req_buf[2u64].to_u64() << 16u64) | (req_buf[3u64].to_u64() << 24u64)
+                            if 4u64 + blen < req_len {
+                                let bucket = bytes_to_str(req_buf[4u64..(4u64 + blen)])
+                                let key = bytes_to_str(req_buf[(4u64 + blen)..req_len])
+                                bridge.r2_ops = bridge.r2_ops + 1u64
+                                match on_r2_get(bucket, key, resp_cap) {
+                                    .Some(val) => {
+                                        let n = if val.len() < resp_cap { val.len() } else { resp_cap }
+                                        if n > 0u64 {
+                                            try { sb.vm.mem_write(resp_gpa, val[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                                        }
+                                        found_len = n
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        try { sb.vm.set_ret(found_len, 0u64)? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                    } else if fn_id == abi.HOST_FN_R2_PUT {
+                        // req = [bucket_len: u32 LE][key_len: u32 LE][bucket][key][val]
+                        let req_buf = Vec.with_capacity<u8>(req_len)
+                        for _ in 0u64..req_len { req_buf.push(0u8) }
+                        if req_len > 0u64 {
+                            try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        let ret_code: u64 = 1u64
+                        if use_storage_hooks && req_len >= 8u64 {
+                            let blen = req_buf[0u64].to_u64() | (req_buf[1u64].to_u64() << 8u64) | (req_buf[2u64].to_u64() << 16u64) | (req_buf[3u64].to_u64() << 24u64)
+                            let klen = req_buf[4u64].to_u64() | (req_buf[5u64].to_u64() << 8u64) | (req_buf[6u64].to_u64() << 16u64) | (req_buf[7u64].to_u64() << 24u64)
+                            if 8u64 + blen + klen <= req_len && blen > 0u64 && klen > 0u64 {
+                                let bucket = bytes_to_str(req_buf[8u64..(8u64 + blen)])
+                                let key = bytes_to_str(req_buf[(8u64 + blen)..(8u64 + blen + klen)])
+                                let val_off = 8u64 + blen + klen
+                                let val = Vec.with_capacity<u8>(req_len - val_off)
+                                for i in val_off..req_len { val.push(req_buf[i]) }
+                                bridge.r2_ops = bridge.r2_ops + 1u64
+                                ret_code = if on_r2_put(bucket, key, val) { 0u64 } else { 2u64 }
+                            }
+                        }
+                        try { sb.vm.set_ret(ret_code, 0u64)? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                    } else if fn_id == abi.HOST_FN_R2_DEL {
+                        // req = [bucket_len: u32 LE][bucket][key]
+                        let req_buf = Vec.with_capacity<u8>(req_len)
+                        for _ in 0u64..req_len { req_buf.push(0u8) }
+                        if req_len > 0u64 {
+                            try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        let ret_code: u64 = 1u64
+                        if use_storage_hooks && req_len >= 4u64 {
+                            let blen = req_buf[0u64].to_u64() | (req_buf[1u64].to_u64() << 8u64) | (req_buf[2u64].to_u64() << 16u64) | (req_buf[3u64].to_u64() << 24u64)
+                            if 4u64 + blen < req_len {
+                                let bucket = bytes_to_str(req_buf[4u64..(4u64 + blen)])
+                                let key = bytes_to_str(req_buf[(4u64 + blen)..req_len])
+                                bridge.r2_ops = bridge.r2_ops + 1u64
+                                ret_code = if on_r2_del(bucket, key) { 0u64 } else { 2u64 }
+                            }
+                        }
+                        try { sb.vm.set_ret(ret_code, 0u64)? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                    } else if fn_id == abi.HOST_FN_SQL_QUERY {
+                        // req = [db_len: u32 LE][db][sql]
+                        let req_buf = Vec.with_capacity<u8>(req_len)
+                        for _ in 0u64..req_len { req_buf.push(0u8) }
+                        if req_len > 0u64 {
+                            try { sb.vm.mem_read(req_gpa, mut req_buf[0u64..req_len])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                        }
+                        let found_len: u64 = 18_446_744_073_709_551_615u64
+                        if use_storage_hooks && req_len >= 4u64 {
+                            let dlen = req_buf[0u64].to_u64() | (req_buf[1u64].to_u64() << 8u64) | (req_buf[2u64].to_u64() << 16u64) | (req_buf[3u64].to_u64() << 24u64)
+                            if 4u64 + dlen < req_len {
+                                let db = bytes_to_str(req_buf[4u64..(4u64 + dlen)])
+                                let sql_s = bytes_to_str(req_buf[(4u64 + dlen)..req_len])
+                                bridge.sql_ops = bridge.sql_ops + 1u64
+                                match on_sql_query(db, sql_s, resp_cap) {
+                                    .Some(val) => {
+                                        let n = if val.len() < resp_cap { val.len() } else { resp_cap }
+                                        if n > 0u64 {
+                                            try { sb.vm.mem_write(resp_gpa, val[0u64..n])? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
+                                        }
+                                        found_len = n
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        try { sb.vm.set_ret(found_len, 0u64)? } catch { hv.Error { detail, .. } => fail SandboxError { detail: detail } }
                     } else {
                         try {
                             sb.vm.set_ret(18_446_744_073_709_551_578u64, 0u64)?
