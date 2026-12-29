@@ -2,6 +2,17 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.3.4] - 2026-12-29
+
+### Added
+- **Zero-Downtime App Hot-Swap API (`DirectRuntime.upsert_app`, `remove_app`, `reload_app_from_disk`):** Enables live worker deployment (`POST /v1/apps`, `DELETE /v1/apps/<name>`) and hot-reload dev servers (`bloodmist dev`) directly inside embedded `DirectRuntime` hosts without restarting the process.
+- **Trigger & Rate-Limit Manifest Fields (`pkg/daemon/manifest.blood`):** Added `cron`/`crons`, `queue`/`queues`, and `rate_limit_rpm` fields to `[[app]]` blocks (`AppSpec` & `LoadedApp`, backwards-compatible defaults) plus `src_path` tracking on `LoadedApp`.
+
+## [0.3.3] - 2026-12-29
+
+### Added
+- **Direct Wasm & Lua Storage Hostcalls (`HOST_FN_R2_GET/PUT/DEL`, `HOST_FN_SQL_QUERY`):** Added `DirectRuntime.dispatch_with_storage` and `Sandbox.run_with_storage` plus `allow_r2` / `allow_sql` manifest capabilities.
+
 ## [0.3.2] - 2026-12-28
 
 Built and verified on **Blood `0.0.26`**.

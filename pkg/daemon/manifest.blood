@@ -75,6 +75,9 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
     let cur_assets_dir = ""
     let cur_spa_fallback = false
     let cur_pol = policy.SandboxPolicy.default_strict()
+    let cur_crons = Vec.new<str>()
+    let cur_queues = Vec.new<str>()
+    let cur_rate_limit_rpm: u64 = 0u64
 
     let raw = std.bytes.of_str(text)
     let pos: u64 = 0u64
@@ -99,6 +102,9 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
                     assets_dir: cur_assets_dir.clone()
                     spa_fallback: cur_spa_fallback
                     pol: clone_policy(cur_pol)
+                    crons: cur_crons.clone()
+                    queues: cur_queues.clone()
+                    rate_limit_rpm: cur_rate_limit_rpm
                 })
             }
             in_app = true
@@ -112,6 +118,9 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
             cur_spa_fallback = false
             cur_pol = policy.SandboxPolicy.default_strict()
             cur_pol.timeout_ms = default_timeout_ms
+            cur_crons = Vec.new<str>()
+            cur_queues = Vec.new<str>()
+            cur_rate_limit_rpm = 0u64
             continue
         }
 
@@ -160,6 +169,20 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
             else if key == "allow_http_host" {
                 cur_pol.allow_http = true
                 cur_pol.allowed_http_hosts.push(move val)
+            } else if key == "cron" || key == "crons" {
+                let cparts = val.split(",")
+                for ci in 0u64..cparts.len() {
+                    let cp = cparts[ci].trim()
+                    if !cp.is_empty() { cur_crons.push(cp) }
+                }
+            } else if key == "queue" || key == "queues" {
+                let qparts = val.split(",")
+                for qi in 0u64..qparts.len() {
+                    let qp = qparts[qi].trim()
+                    if !qp.is_empty() { cur_queues.push(qp) }
+                }
+            } else if key == "rate_limit_rpm" {
+                if parse_u64_strict(val) is .Some(v) { cur_rate_limit_rpm = v }
             }
         }
     }
@@ -176,6 +199,9 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
             assets_dir: cur_assets_dir.clone()
             spa_fallback: cur_spa_fallback
             pol: clone_policy(cur_pol)
+            crons: cur_crons.clone()
+            queues: cur_queues.clone()
+            rate_limit_rpm: cur_rate_limit_rpm
         })
     }
 

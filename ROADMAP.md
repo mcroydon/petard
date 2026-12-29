@@ -26,13 +26,15 @@
 - [x] **Jailed static site & asset bundle serving (`kind = "static"` & `assets_dir`)** with traversal rejection, MIME typing (`application/wasm`, `text/html`), immutable `/assets/*` caching, and `404.html` fallback
 - [x] **Verified end-to-end 4-layer Pure-Blood Edge Stack ([`mcroydon/bloodmist`](https://github.com/mcroydon/bloodmist)):** `bloodbal` → Unix domain socket → `petard --workers 4` → `blood-web` SSR/WASM site + Blood-Wasm/Lua/native microservices → `bloodkey`
 
-## v0.4.0 — Direct Blood-to-Blood Embedding, Linux ARM64 KVM, Hot-Reload Dev Loop & WASI
-- [ ] **Direct Blood-to-Blood embedding (`pkg/petard` + `bloodbal` + `bloodkey`):** clean in-process worker-pool & direct KV service trait so `bloodmist` can dispatch straight from `bloodbal` into `petard` and `bloodkey` with zero Unix/TCP socket hops (plus lock-free `mmap` shared-memory ring IPC for multi-process HVF workers on macOS)
-- [ ] **Linux ARM64 `/dev/kvm` backend** (AWS Graviton / Ampere) and dirty-page incremental snapshot restore
-- [ ] **`petard dev` hot-reload loop** & dynamic HTTP worker deploy API (`POST /v1/apps`)
+## v0.3.3 — Direct Blood-to-Blood Storage Hostcalls & Embedded Runtime ✅ (Current)
+- [x] **Direct Blood-to-Blood embedding (`DirectRuntime`):** zero-socket in-process dispatch for `bloodmist` (`dispatch_with_storage`) with direct KV, `b4` R2 (`HOST_FN_R2_GET/PUT/DEL`), and `bloodrow` SQL (`HOST_FN_SQL_QUERY`) hypercalls
+- [x] **Wasm & Lua storage bindings:** `petard_r2_get/put/del` + `petard_sql_query` imports in `wasm_guest.c` and `r2_get/put/del` + `sql_query` builtins in `lua_guest.c` gated by `allow_r2` / `allow_sql` manifest policies
+
+## v0.3.4+ — Live App Hot-Swap, Triggers, Multi-Core Pools & Linux ARM64 KVM
+- [ ] **Live app upsert/remove & trigger manifest fields (`v0.3.4`):** `DirectRuntime.upsert_app` / `remove_app` / `reload_app` for zero-downtime hot-reload & live deploy, plus `crons`, `queues`, and `rate_limit_rpm` fields in `workers.toml`
+- [ ] **Single-binary multi-core VM pools:** Linux `/dev/kvm` in-process N-VM worker pool (`KVM_CREATE_VM` × N) and macOS Apple Silicon HVF lock-free `mmap` shared-memory ring IPC across child worker processes
+- [ ] **Linux ARM64 `/dev/kvm` backend** (AWS Graviton / Ampere / ARM64 edge nodes) and dirty-page incremental snapshot restore
 - [ ] **WASI Preview 1** support and expanded Lua stdlib (`table`, `string`, `math`, JSON)
-- [ ] **Cron & `bloodkey` Stream-triggered workers** alongside HTTP triggers, plus on-disk warm snapshot caching
-- [ ] **OpenTelemetry observability (`pkg/otel`):** Optional OTLP traces & metrics (cold boot, warm snapshot restore µs, guest run µs, hypercall counts, KV/HTTP egress spans) propagating W3C `traceparent` from `bloodbal` into worker runs
 - [ ] **Independent threat-model & hypervisor boundary audit**
 
 ## Explicit Non-Goals

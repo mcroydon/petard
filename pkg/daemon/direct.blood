@@ -40,6 +40,8 @@ pub linear struct DirectRuntime {
     pub bridge: petard.HostBridge
     pub metrics: Metrics
     pub kv_kind: str
+    pub lua_guest_path: str
+    pub wasm_guest_path: str
 }
 
 priv fn DirectResponse.simple(code: u32, content_type: str, body: [u8]) -> DirectResponse {
@@ -114,6 +116,7 @@ pub fn DirectRuntime.load(move config: Config, kv_kind_label: str) -> DirectRunt
             kind: s.kind
             route_prefix: s.route_prefix
             host_match: s.host_match
+            src_path: s.src_path
             guest_image_path: gpath
             guest_image_bytes: gbytes
             payload: payload
@@ -121,6 +124,9 @@ pub fn DirectRuntime.load(move config: Config, kv_kind_label: str) -> DirectRunt
             spa_fallback: s.spa_fallback
             kv_namespace: ns
             pol: pol
+            crons: s.crons
+            queues: s.queues
+            rate_limit_rpm: s.rate_limit_rpm
             runs: 0u64
             ok_runs: 0u64
             fault_runs: 0u64
@@ -173,7 +179,190 @@ pub fn DirectRuntime.load(move config: Config, kv_kind_label: str) -> DirectRunt
         bridge: move bridge
         metrics: move metrics
         kv_kind: kv_kind_label.clone()
+        lua_guest_path: config.lua_guest_path.clone()
+        wasm_guest_path: config.wasm_guest_path.clone()
     }
+}
+
+/// Hot-deploys or updates an app in-place inside `DirectRuntime` with zero downtime.
+/// If `inline_payload` is `.Some(bytes)`, uses those bytes directly for Lua/Wasm apps;
+/// otherwise reads from `spec.src_path` on disk. Returns `true` if replacing an existing app.
+pub fn DirectRuntime.upsert_app(
+    mut rt: DirectRuntime
+    spec: AppSpec
+    move inline_payload: Option<Vec<u8>>
+) -> bool needs { hv.Sys, std.sys.Fs } fails { DirectError } {
+    if spec.name == "" {
+        fail DirectError { detail: "app name must not be empty" }
+    }
+    let gpath = match spec.kind {
+        .Native => spec.image_path.clone()
+        .Lua => if spec.image_path != "" { spec.image_path.clone() } else { rt.lua_guest_path.clone() }
+        .Wasm => if spec.image_path != "" { spec.image_path.clone() } else { rt.wasm_guest_path.clone() }
+        .Static => ""
+    }
+    let gbytes = if spec.kind == .Static {
+        Vec.new<u8>()
+    } else {
+        // Reuse already-loaded guest image bytes when available to avoid extra disk I/O.
+        let cached: Option<Vec<u8>> = for i in 0u64..rt.apps.len() {
+            if rt.apps[i].guest_image_path == gpath && rt.apps[i].guest_image_bytes.len() > 0u64 {
+                break .Some(rt.apps[i].guest_image_bytes.clone())
+            }
+        } else {
+            .None
+        }
+        match cached {
+            .Some(b) => b
+            .None => match read_file_vec(gpath, 32u64 * 1024u64 * 1024u64) {
+                .Some(b) => b
+                .None => fail DirectError { detail: "cannot read guest image '${gpath}' for app '${spec.name}'" }
+            }
+        }
+    }
+    let payload: Vec<u8> = match spec.kind {
+        .Native | .Static => Vec.new<u8>()
+        .Lua => match move inline_payload {
+            .Some(b) => move b
+            .None => match read_file_vec(spec.src_path, 1024u64 * 1024u64) {
+                .Some(b) => b
+                .None => fail DirectError { detail: "cannot read Lua script '${spec.src_path}' for app '${spec.name}'" }
+            }
+        }
+        .Wasm => match move inline_payload {
+            .Some(b) => move b
+            .None => match read_file_vec(spec.src_path, 4u64 * 1024u64 * 1024u64) {
+                .Some(b) => b
+                .None => fail DirectError { detail: "cannot read Wasm module '${spec.src_path}' for app '${spec.name}'" }
+            }
+        }
+    }
+    let pol = clone_policy(spec.pol)
+    if spec.kind == .Wasm {
+        let need_heap = if payload.len() > 32768u64 { 3584u64 * 1024u64 } else { 2560u64 * 1024u64 }
+        let need_max = if payload.len() > 32768u64 { 4608u64 * 1024u64 } else { 4096u64 * 1024u64 }
+        if pol.heap_size < need_heap { pol.heap_size = need_heap }
+        if pol.max_memory_bytes < need_max { pol.max_memory_bytes = need_max }
+    }
+
+    let existing_idx: Option<u64> = for i in 0u64..rt.apps.len() {
+        if rt.apps[i].name == spec.name { break .Some(i) }
+    } else {
+        .None
+    }
+
+    // If a native guest binary changed in-place, invalidate the cached hot VM snapshot.
+    if spec.kind == .Native && rt.hot.len() > 0u64 && rt.hot[0u64].guest_image_path == gpath {
+        clear_hot_vec(mut rt.hot)
+    }
+
+    let ns = "petard:${spec.name}:"
+    match existing_idx {
+        .Some(idx) => {
+            let prev_runs = rt.apps[idx].runs
+            let prev_ok = rt.apps[idx].ok_runs
+            let prev_fault = rt.apps[idx].fault_runs
+            rt.apps[idx] = LoadedApp {
+                name: spec.name.clone()
+                kind: spec.kind
+                route_prefix: spec.route_prefix.clone()
+                host_match: spec.host_match.clone()
+                src_path: spec.src_path.clone()
+                guest_image_path: gpath
+                guest_image_bytes: gbytes
+                payload: payload
+                assets_dir: spec.assets_dir.clone()
+                spa_fallback: spec.spa_fallback
+                kv_namespace: ns
+                pol: pol
+                crons: spec.crons.clone()
+                queues: spec.queues.clone()
+                rate_limit_rpm: spec.rate_limit_rpm
+                runs: prev_runs
+                ok_runs: prev_ok
+                fault_runs: prev_fault
+            }
+            true
+        }
+        .None => {
+            if spec.kind != .Static && rt.first_vm_idx is .None {
+                rt.first_vm_idx = .Some(rt.apps.len())
+            }
+            rt.apps.push(LoadedApp {
+                name: spec.name.clone()
+                kind: spec.kind
+                route_prefix: spec.route_prefix.clone()
+                host_match: spec.host_match.clone()
+                src_path: spec.src_path.clone()
+                guest_image_path: gpath
+                guest_image_bytes: gbytes
+                payload: payload
+                assets_dir: spec.assets_dir.clone()
+                spa_fallback: spec.spa_fallback
+                kv_namespace: ns
+                pol: pol
+                crons: spec.crons.clone()
+                queues: spec.queues.clone()
+                rate_limit_rpm: spec.rate_limit_rpm
+                runs: 0u64
+                ok_runs: 0u64
+                fault_runs: 0u64
+            })
+            false
+        }
+    }
+}
+
+/// Removes a registered app by name from `DirectRuntime`. Returns `true` if found and removed.
+pub fn DirectRuntime.remove_app(mut rt: DirectRuntime, name: str) -> bool needs { hv.Sys } {
+    let found = false
+    let next = Vec.with_capacity<LoadedApp>(rt.apps.len())
+    let new_first: Option<u64> = .None
+    for i in 0u64..rt.apps.len() {
+        if rt.apps[i].name == name {
+            found = true
+            if rt.apps[i].kind == .Native && rt.hot.len() > 0u64 && rt.hot[0u64].guest_image_path == rt.apps[i].guest_image_path {
+                clear_hot_vec(mut rt.hot)
+            }
+            continue
+        }
+        if rt.apps[i].kind != .Static && new_first is .None {
+            new_first = .Some(next.len())
+        }
+        next.push(rt.apps[i].clone())
+    }
+    if found {
+        rt.apps = next
+        rt.first_vm_idx = new_first
+    }
+    found
+}
+
+/// Reloads an existing Lua/Wasm/Native app's payload or image from disk in-place.
+pub fn DirectRuntime.reload_app_from_disk(mut rt: DirectRuntime, name: str) -> bool needs { hv.Sys, std.sys.Fs } fails { DirectError } {
+    let idx_opt: Option<u64> = for i in 0u64..rt.apps.len() {
+        if rt.apps[i].name == name { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(idx) = idx_opt else { return false }
+    let app = rt.apps[idx].clone()
+    let spec = AppSpec {
+        name: app.name
+        kind: app.kind
+        route_prefix: app.route_prefix
+        host_match: app.host_match
+        src_path: app.src_path
+        image_path: if app.kind == .Native { app.guest_image_path } else { "" }
+        assets_dir: app.assets_dir
+        spa_fallback: app.spa_fallback
+        pol: app.pol
+        crons: app.crons
+        queues: app.queues
+        rate_limit_rpm: app.rate_limit_rpm
+    }
+    let _ = rt.upsert_app(spec, .None)?
+    true
 }
 
 /// Closes the embedded hardware microVM and frees all hypervisor resources.

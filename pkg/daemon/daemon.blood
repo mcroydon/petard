@@ -67,6 +67,9 @@ pub struct AppSpec {
     pub assets_dir: str
     pub spa_fallback: bool
     pub pol: policy.SandboxPolicy
+    pub crons: Vec<str> = []
+    pub queues: Vec<str> = []
+    pub rate_limit_rpm: u64 = 0u64
 }
 
 pub struct Config {
@@ -90,6 +93,7 @@ pub struct LoadedApp {
     pub kind: AppKind
     pub route_prefix: str
     pub host_match: str
+    pub src_path: str = ""
     pub guest_image_path: str
     pub guest_image_bytes: Vec<u8>
     pub payload: Vec<u8>
@@ -97,6 +101,9 @@ pub struct LoadedApp {
     pub spa_fallback: bool
     pub kv_namespace: str
     pub pol: policy.SandboxPolicy
+    pub crons: Vec<str> = []
+    pub queues: Vec<str> = []
+    pub rate_limit_rpm: u64 = 0u64
     pub runs: u64
     pub ok_runs: u64
     pub fault_runs: u64
