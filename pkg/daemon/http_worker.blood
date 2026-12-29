@@ -87,11 +87,25 @@ pub struct WorkerRequest {
     pub headers_block: str
 }
 
+priv fn sanitize_env_line(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c != 10u8 && c != 13u8 && c != 0u8 { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Builds the `PTWKR02` Workers HTTP request envelope for Lua & Wasm guests:
 /// `PTWKR02\n<payload_len>\n<method>\n<host>\n<path>\n<query>\n<headers_len>\n<body_len>\n<payload><headers><body...>`
 pub fn build_worker_envelope(payload: [u8], req: WorkerRequest, body: [u8]) -> Vec<u8> {
+    let sm = sanitize_env_line(req.method)
+    let sh = sanitize_env_line(req.host)
+    let sp = sanitize_env_line(req.path)
+    let sq = sanitize_env_line(req.query)
     let hblk = std.bytes.of_str(req.headers_block)
-    let hdr = "PTWKR02\n${payload.len()}\n${req.method}\n${req.host}\n${req.path}\n${req.query}\n${hblk.len()}\n${body.len()}\n"
+    let hdr = "PTWKR02\n${payload.len()}\n${sm}\n${sh}\n${sp}\n${sq}\n${hblk.len()}\n${body.len()}\n"
     let hb = std.bytes.of_str(hdr)
     let out = Vec.with_capacity<u8>(hb.len() + payload.len() + hblk.len() + body.len())
     for i in 0u64..hb.len() { out.push(hb[i]) }

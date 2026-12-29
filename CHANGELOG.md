@@ -2,6 +2,24 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.3.1] - 2026-12-28
+
+### Added
+- **Direct Blood-to-Blood Embedding API (`pkg/daemon/direct.blood`, `pkg/petard/petard.blood`):**
+  - Added `DirectRuntime` (`load`, `dispatch`, `close`) and `Sandbox.run_with_kv` so single-binary hosts like [`bloodmist`](https://github.com/mcroydon/bloodmist) can dispatch parsed HTTP requests and in-process KV operations directly into hardware microVMs with zero Unix/TCP socket hops.
+  - Added `json_escape(s)` builtin to `guests/runtimes/lua_guest.c`.
+  - Declared explicit `allow_ffi` and capability edges across all workspace packages for external Git dependency consumers.
+
+### Performance
+- **Wasm MicroVM Hot-Path Optimization (`guests/runtimes/wasm_guest.c`, `sdk/petard_guest.h`, `pkg/daemon/`):**
+  - Eliminated redundant multi-megabyte scalar zero-clearing of pristine snapshot-restored heap RAM in `wasm_guest.c`, added a 512-entry direct-mapped jump-target cache (`find_matching_end_cached`) eliminating `O(N^2)` bytecode re-scans in loops, upgraded freestanding `memcpy`/`memset` in `sdk/petard_guest.h` to 64-bit word-aligned fast paths, and tightened Wasm snapshot heap budgets (cutting snapshot RAM copy in half for `blood-web` workers).
+
+### Security
+- **Wasm 64-bit Effective Address Bounds Checking & Call-Depth Guard (`guests/runtimes/wasm_guest.c`):**
+  - Computed all Wasm linear-memory load/store effective addresses (`base + offset`) in `uint64_t` to prevent 32-bit wraparound bypasses of `mem_check`, enforced a 64-frame call-depth guard, and capped `blood-web` `WorkerAction` output size at `1 MB`.
+- **`PTWKR02` Envelope Framing Sanitization (`pkg/daemon/http_worker.blood`):**
+  - Stripped `\r`, `\n`, and `\0` from `method`, `host`, `path`, and `query` prior to constructing `PTWKR02` envelopes so untrusted inputs cannot spoof line-framed guest metadata.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

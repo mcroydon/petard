@@ -457,8 +457,8 @@ pub fn serve(move config: Config) -> i32 needs {
         }
         let pol = s.pol
         if s.kind == .Wasm {
-            let need_heap = if payload.len() > 32768u64 { 6144u64 * 1024u64 } else { 2560u64 * 1024u64 }
-            let need_max = if payload.len() > 32768u64 { 8192u64 * 1024u64 } else { 4096u64 * 1024u64 }
+            let need_heap = if payload.len() > 32768u64 { 3584u64 * 1024u64 } else { 2560u64 * 1024u64 }
+            let need_max = if payload.len() > 32768u64 { 4608u64 * 1024u64 } else { 4096u64 * 1024u64 }
             if pol.heap_size < need_heap { pol.heap_size = need_heap }
             if pol.max_memory_bytes < need_max { pol.max_memory_bytes = need_max }
         }

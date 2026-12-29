@@ -1,6 +1,6 @@
 Package {
     name: "petard_cli"
-    version: "0.3.0"
+    version: "0.3.1"
     deps: [
         Dep { name: "abi" }
         Dep { name: "hv", allow_ffi: true }

@@ -24,13 +24,17 @@ static uint8_t *g_heap = 0;
 static uint64_t g_heap_pos = 0;
 static uint64_t g_heap_cap = 0;
 
-static void *halloc(uint64_t n) {
+/* Guest heap is pristine-zeroed by snapshot restore; halloc_raw skips redundant O(N) zeroing! */
+static void *halloc_raw(uint64_t n) {
     n = (n + 15ULL) & ~15ULL;
-    if (g_heap_pos + n > g_heap_cap) petard_abort(1, "wasm: OOM", 9);
+    if (n > g_heap_cap || g_heap_pos > g_heap_cap - n) petard_abort(1, "wasm: OOM", 9);
     void *p = g_heap + g_heap_pos;
     g_heap_pos += n;
-    for (uint64_t i = 0; i < n; i++) ((uint8_t *)p)[i] = 0;
     return p;
+}
+
+static void *halloc(uint64_t n) {
+    return halloc_raw(n);
 }
 
 static void print_i64(int64_t v) {
@@ -351,31 +355,56 @@ static uint32_t find_matching_end(const uint8_t *c, uint32_t len, uint32_t pc, u
     return len;
 }
 
-static void mem_check(uint32_t addr, uint32_t sz) {
-    if (addr > g_mem_size || sz > g_mem_size - addr) {
+typedef struct {
+    const uint8_t *key;
+    uint32_t end_pc;
+    uint32_t else_pc;
+} JCacheEntry;
+
+static JCacheEntry g_jcache[512];
+static uint32_t g_call_depth = 0;
+
+static uint32_t find_matching_end_cached(const uint8_t *c, uint32_t len, uint32_t pc, uint32_t *out_else) {
+    const uint8_t *k = c + pc;
+    uint32_t slot = (uint32_t)(((uintptr_t)k >> 1) ^ ((uintptr_t)k >> 10)) & 511u;
+    if (g_jcache[slot].key == k) {
+        if (out_else) *out_else = g_jcache[slot].else_pc;
+        return g_jcache[slot].end_pc;
+    }
+    uint32_t ep = 0;
+    uint32_t end_pc = find_matching_end(c, len, pc, &ep);
+    g_jcache[slot].key = k;
+    g_jcache[slot].end_pc = end_pc;
+    g_jcache[slot].else_pc = ep;
+    if (out_else) *out_else = ep;
+    return end_pc;
+}
+
+static void mem_check(uint64_t addr, uint64_t sz) {
+    if (addr > (uint64_t)g_mem_size || sz > (uint64_t)g_mem_size - addr) {
         petard_abort(7, "wasm: mem OOB", 13);
     }
 }
 
-static uint32_t load_u32(uint32_t addr) {
+static uint32_t load_u32(uint64_t addr) {
     mem_check(addr, 4);
     return (uint32_t)g_mem[addr] | ((uint32_t)g_mem[addr+1] << 8) |
            ((uint32_t)g_mem[addr+2] << 16) | ((uint32_t)g_mem[addr+3] << 24);
 }
-static uint64_t load_u64(uint32_t addr) {
+static uint64_t load_u64(uint64_t addr) {
     mem_check(addr, 8);
     uint64_t lo = (uint64_t)load_u32(addr);
     uint64_t hi = (uint64_t)load_u32(addr + 4);
     return lo | (hi << 32);
 }
-static void store_u32(uint32_t addr, uint32_t v) {
+static void store_u32(uint64_t addr, uint32_t v) {
     mem_check(addr, 4);
     g_mem[addr]   = (uint8_t)(v & 0xff);
     g_mem[addr+1] = (uint8_t)((v >> 8) & 0xff);
     g_mem[addr+2] = (uint8_t)((v >> 16) & 0xff);
     g_mem[addr+3] = (uint8_t)((v >> 24) & 0xff);
 }
-static void store_u64(uint32_t addr, uint64_t v) {
+static void store_u64(uint64_t addr, uint64_t v) {
     mem_check(addr, 8);
     store_u32(addr, (uint32_t)(v & 0xffffffffu));
     store_u32(addr + 4, (uint32_t)(v >> 32));
@@ -502,6 +531,8 @@ static void exec_func(uint32_t fidx) {
 
     uint32_t local_idx = fidx - g_nimports;
     if (local_idx >= g_nfuncs) petard_abort(5, "wasm: bad func idx", 18);
+    if (g_call_depth >= 64) petard_abort(3, "wasm: call stack overflow", 25);
+    g_call_depth++;
     WFunc *f = &g_funcs[local_idx];
     WType *wt = &g_types[f->type_idx];
 
@@ -530,7 +561,7 @@ static void exec_func(uint32_t fidx) {
                 int64_t bt = read_i64_leb(c, len, &pc);
                 int arity = (bt == -64 || bt == 0x40) ? 0 : (bt < 0 ? 1 : (int)g_types[bt].nresults);
                 uint32_t else_pc = 0;
-                uint32_t end_pc = find_matching_end(c, len, pc, &else_pc);
+                uint32_t end_pc = find_matching_end_cached(c, len, pc, &else_pc);
                 if (op == 0x04) {
                     int32_t cond = (int32_t)pop();
                     if (!cond) {
@@ -554,7 +585,7 @@ static void exec_func(uint32_t fidx) {
             }
             case 0x0b: {
                 if (bp > 0) bp--;
-                if (bp == 0) return;
+                if (bp == 0) { g_call_depth--; return; }
                 break;
             }
             case 0x0c:
@@ -577,7 +608,7 @@ static void exec_func(uint32_t fidx) {
                     if (op == 0x0d) take = ((int32_t)pop() != 0);
                 }
                 if (take) {
-                    if ((int)depth >= bp) return;
+                    if ((int)depth >= bp) { g_call_depth--; return; }
                     int target = bp - 1 - (int)depth;
                     Block blk = blocks[target];
                     if (blk.kind == 1) {
@@ -589,7 +620,7 @@ static void exec_func(uint32_t fidx) {
                         bp = target;
                         g_sp = blk.sp;
                         if (blk.arity) push(rv);
-                        if (bp == 0) return;
+                        if (bp == 0) { g_call_depth--; return; }
                         pc = blk.end_pc;
                     }
                 }
@@ -599,6 +630,7 @@ static void exec_func(uint32_t fidx) {
                 int64_t rv = wt->nresults ? pop() : 0;
                 g_sp = blocks[0].sp;
                 if (wt->nresults) push(rv);
+                g_call_depth--;
                 return;
             }
             case 0x10: {
@@ -626,31 +658,31 @@ static void exec_func(uint32_t fidx) {
             case 0x22: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); locals[i] = g_stack[g_sp - 1]; break; }
             case 0x23: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); push(g_globals[i]); break; }
             case 0x24: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); g_globals[i] = pop(); break; }
-            /* Loads */
-            case 0x28: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(int32_t)load_u32((uint32_t)pop() + off)); break; }
-            case 0x29: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)load_u64((uint32_t)pop() + off)); break; }
-            case 0x2a: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(uint64_t)load_u32((uint32_t)pop() + off)); break; }
-            case 0x2b: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)load_u64((uint32_t)pop() + off)); break; }
-            case 0x2c: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); push((int64_t)(int8_t)g_mem[a]); break; }
-            case 0x2d: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); push((int64_t)g_mem[a]); break; }
-            case 0x2e: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(int16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
-            case 0x2f: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(uint16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
-            case 0x30: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); push((int64_t)(int8_t)g_mem[a]); break; }
-            case 0x31: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); push((int64_t)g_mem[a]); break; }
-            case 0x32: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(int16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
-            case 0x33: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t a = (uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(uint16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
-            case 0x34: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(int32_t)load_u32((uint32_t)pop() + off)); break; }
-            case 0x35: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); push((int64_t)(uint64_t)load_u32((uint32_t)pop() + off)); break; }
+            /* Loads (64-bit effective address prevents 32-bit base+offset wraparound!) */
+            case 0x28: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)(int32_t)load_u32((uint64_t)(uint32_t)pop() + off)); break; }
+            case 0x29: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)load_u64((uint64_t)(uint32_t)pop() + off)); break; }
+            case 0x2a: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)(uint64_t)load_u32((uint64_t)(uint32_t)pop() + off)); break; }
+            case 0x2b: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)load_u64((uint64_t)(uint32_t)pop() + off)); break; }
+            case 0x2c: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 1); push((int64_t)(int8_t)g_mem[a]); break; }
+            case 0x2d: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 1); push((int64_t)g_mem[a]); break; }
+            case 0x2e: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(int16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
+            case 0x2f: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(uint16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
+            case 0x30: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 1); push((int64_t)(int8_t)g_mem[a]); break; }
+            case 0x31: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 1); push((int64_t)g_mem[a]); break; }
+            case 0x32: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(int16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
+            case 0x33: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 2); push((int64_t)(uint16_t)(g_mem[a] | (g_mem[a+1] << 8))); break; }
+            case 0x34: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)(int32_t)load_u32((uint64_t)(uint32_t)pop() + off)); break; }
+            case 0x35: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)(uint64_t)load_u32((uint64_t)(uint32_t)pop() + off)); break; }
             /* Stores */
             case 0x36:
-            case 0x38: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t v = (uint32_t)pop(); store_u32((uint32_t)pop() + off, v); break; }
+            case 0x38: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint32_t v = (uint32_t)pop(); store_u32((uint64_t)(uint32_t)pop() + off, v); break; }
             case 0x37:
-            case 0x39: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint64_t v = (uint64_t)pop(); store_u64((uint32_t)pop() + off, v); break; }
+            case 0x39: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint64_t v = (uint64_t)pop(); store_u64((uint64_t)(uint32_t)pop() + off, v); break; }
             case 0x3a:
-            case 0x3c: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint8_t v = (uint8_t)pop(); uint32_t a = (uint32_t)pop() + off; mem_check(a, 1); g_mem[a] = v; break; }
+            case 0x3c: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint8_t v = (uint8_t)pop(); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 1); g_mem[a] = v; break; }
             case 0x3b:
-            case 0x3d: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint16_t v = (uint16_t)pop(); uint32_t a = (uint32_t)pop() + off; mem_check(a, 2); g_mem[a] = (uint8_t)(v & 0xff); g_mem[a+1] = (uint8_t)(v >> 8); break; }
-            case 0x3e: { (void)read_u32_leb(c, len, &pc); uint32_t off = (uint32_t)read_u32_leb(c, len, &pc); uint32_t v = (uint32_t)pop(); store_u32((uint32_t)pop() + off, v); break; }
+            case 0x3d: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint16_t v = (uint16_t)pop(); uint64_t a = (uint64_t)(uint32_t)pop() + off; mem_check(a, 2); g_mem[a] = (uint8_t)(v & 0xff); g_mem[a+1] = (uint8_t)(v >> 8); break; }
+            case 0x3e: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); uint32_t v = (uint32_t)pop(); store_u32((uint64_t)(uint32_t)pop() + off, v); break; }
             case 0x3f: { (void)read_u32_leb(c, len, &pc); push((int64_t)g_mem_pages); break; }
             case 0x40: {
                 (void)read_u32_leb(c, len, &pc);
@@ -764,6 +796,7 @@ static void exec_func(uint32_t fidx) {
                 petard_abort(8, "wasm: unsupported opcode", 24);
         }
     }
+    g_call_depth--;
 }
 
 static int b64_val(uint8_t c) {
@@ -916,6 +949,7 @@ static void run_blood_web_worker(
             push((int64_t)out_cap);
             exec_func(resume_fidx);
             uint32_t need = (uint32_t)pop();
+            if (need > 1048576u) petard_abort(1, "wasm: action too large", 22);
             if (need > out_cap) {
                 out_cap = need;
                 out_ptr = bw_alloc_mem(alloc_fidx, out_cap);
@@ -998,6 +1032,7 @@ static void run_blood_web_worker(
     push((int64_t)in_ptr); push((int64_t)req_len); push((int64_t)out_ptr); push((int64_t)out_cap);
     exec_func(handle_fidx);
     uint32_t need = (uint32_t)pop();
+    if (need > 1048576u) petard_abort(1, "wasm: action too large", 22);
     if (need > out_cap) {
         out_cap = need;
         out_ptr = bw_alloc_mem(alloc_fidx, out_cap);
@@ -1087,8 +1122,8 @@ void petard_entry(const petard_boot_info_t *boot) {
         scan = send;
     }
 
-    /* Leave 256 KB headroom for HTTP output/WorkerReq buffers */
-    uint64_t headroom = (g_heap_cap > 2097152ULL) ? 262144ULL : 16384ULL;
+    /* Leave 256 KB headroom for HTTP output/WorkerReq buffers when heap >= 1.5 MB */
+    uint64_t headroom = (g_heap_cap >= 1572864ULL) ? 262144ULL : 16384ULL;
     uint64_t avail_bytes = (g_heap_cap > g_heap_pos + headroom) ? (g_heap_cap - g_heap_pos - headroom) : 65536ULL;
     g_mem_max_pages = (uint32_t)(avail_bytes / 65536ULL);
     if (g_mem_max_pages < 1) g_mem_max_pages = 1;
@@ -1233,7 +1268,7 @@ void petard_entry(const petard_boot_info_t *boot) {
                 }
                 uint32_t dlen = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                 if (flags == 0 && off <= g_mem_size && dlen <= g_mem_size - off) {
-                    for (uint32_t k = 0; k < dlen; k++) g_mem[off + k] = mod[pos + k];
+                    memcpy(g_mem + off, mod + pos, dlen);
                 }
                 pos += dlen;
             }

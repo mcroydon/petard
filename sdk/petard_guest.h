@@ -147,19 +147,31 @@ static inline void petard_print(const char *s) {
     petard_write_out(s, petard_strlen(s));
 }
 
-/* Freestanding compiler-emitted libc intrinsics (used under -mstrict-align / -nostdlib) */
+/* Freestanding compiler-emitted libc intrinsics (word-aligned fast path under -mstrict-align) */
 __attribute__((used))
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    if ((((uintptr_t)d | (uintptr_t)s) & 7u) == 0u) {
+        while (n >= 8u) {
+            *(uint64_t *)d = *(const uint64_t *)s;
+            d += 8; s += 8; n -= 8;
+        }
+    }
+    while (n > 0u) { *d++ = *s++; n--; }
     return dst;
 }
 
 __attribute__((used))
 void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
-    for (size_t i = 0; i < n; i++) d[i] = (uint8_t)c;
+    uint8_t b = (uint8_t)c;
+    if (n >= 16u) {
+        while (((uintptr_t)d & 7u) != 0u) { *d++ = b; n--; }
+        uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
+        while (n >= 8u) { *(uint64_t *)d = w; d += 8; n -= 8; }
+    }
+    while (n > 0u) { *d++ = b; n--; }
     return dst;
 }
 
@@ -167,9 +179,10 @@ __attribute__((used))
 void *memmove(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
+    if (d == s || n == 0u) return dst;
     if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
+        return memcpy(dst, src, n);
+    } else {
         for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
     }
     return dst;

@@ -497,6 +497,20 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
         uint64_t n = petard_host_call(PETARD_FN_HTTP_FETCH, req, 5 + u.slen, resp, 4096).r0;
         return v_str(resp, (uint32_t)n);
     }
+    if (s_eq(name, nlen, "json_escape") && nargs >= 1) {
+        Val sv = to_str_val(args[0]);
+        char *buf = (char *)halloc(sv.slen * 2 + 1);
+        uint32_t o = 0;
+        for (uint32_t i = 0; i < sv.slen; i++) {
+            unsigned char c = (unsigned char)sv.str[i];
+            if (c == '"' || c == '\\') { buf[o++] = '\\'; buf[o++] = (char)c; }
+            else if (c == '\n') { buf[o++] = '\\'; buf[o++] = 'n'; }
+            else if (c == '\r') { buf[o++] = '\\'; buf[o++] = 'r'; }
+            else if (c == '\t') { buf[o++] = '\\'; buf[o++] = 't'; }
+            else if (c >= 32 && c < 127) { buf[o++] = (char)c; }
+        }
+        return v_str(buf, o);
+    }
     if (s_eq(name, nlen, "len")) {
         if (nargs > 0 && args[0].type == VAL_STR) return v_num((int64_t)args[0].slen);
         return v_num(0);
