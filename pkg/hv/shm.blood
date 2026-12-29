@@ -1,0 +1,189 @@
+/// Lock-free `mmap` shared-memory RPC channel (`ShmChannel`) for zero-copy multi-process
+/// Apple Silicon HVF & Linux KVM worker scaling (`petard` + `bloodmist --workers N`).
+namespace hv
+
+/// Linear shared-memory RPC channel handle backed by cache-line-aligned C11 acquire/release atomics.
+/// Must be closed via `ShmChannel.close(move ch)` or `ShmChannel.close_and_unlink(move ch)`.
+pub linear struct ShmChannel {
+    priv handle: u64
+    pub slot_cap: u64
+}
+
+pub struct ShmMessage {
+    pub code: u32
+    pub payload: Vec<u8>
+}
+
+/// Creates a new file-backed `mmap` shared-memory RPC channel at `path` with `slot_cap` bytes
+/// per direction (request + response).
+pub fn ShmChannel.create(path: str, slot_cap: u64) -> ShmChannel needs { Sys } fails { Error } {
+    let h = Sys.shm_create(std.bytes.of_str(path), slot_cap)
+    if h == 0u64 {
+        fail Error { code: -1i32, detail: "shm_create('${path}', ${slot_cap}) failed" }
+    }
+    let eff = if slot_cap < 4096u64 { 4096u64 } else { slot_cap }
+    ShmChannel { handle: h, slot_cap: eff }
+}
+
+/// Opens an existing `mmap` shared-memory RPC channel created by the coordinator process.
+pub fn ShmChannel.open(path: str, slot_cap: u64) -> ShmChannel needs { Sys } fails { Error } {
+    let h = Sys.shm_open(std.bytes.of_str(path))
+    if h == 0u64 {
+        fail Error { code: -1i32, detail: "shm_open('${path}') failed" }
+    }
+    let eff = if slot_cap < 4096u64 { 4096u64 } else { slot_cap }
+    ShmChannel { handle: h, slot_cap: eff }
+}
+
+/// Closes this mapping without removing the backing file (used by worker processes).
+pub fn ShmChannel.close(move ch: ShmChannel) needs { Sys } {
+    let ShmChannel { handle: h, .. } = move ch
+    if h != 0u64 {
+        Sys.shm_close(h, 0i32)
+    }
+}
+
+/// Closes this mapping and unlinks the backing file (used by coordinator on shutdown).
+pub fn ShmChannel.close_and_unlink(move ch: ShmChannel) needs { Sys } {
+    let ShmChannel { handle: h, .. } = move ch
+    if h != 0u64 {
+        Sys.shm_close(h, 1i32)
+    }
+}
+
+/// Non-blocking submit of a request payload into shared memory (coordinator -> worker).
+pub fn ShmChannel.submit(ch: ShmChannel, req: [u8], flags: u32) needs { Sys } fails { Error } {
+    let rc = Sys.shm_submit(ch.handle, req, flags)
+    if rc != 0i32 {
+        fail Error { code: rc, detail: "shm_submit failed: ${rc}" }
+    }
+}
+
+/// Non-blocking poll for a completed worker reply: returns `.Some(ShmMessage)` when ready,
+/// `.None` if still in flight, or fails on peer close/buffer overflow.
+pub fn ShmChannel.try_collect(ch: ShmChannel, max_resp: u64) -> Option<ShmMessage> needs { Sys } fails { Error } {
+    let cap = if max_resp == 0u64 { ch.slot_cap } else { max_resp }
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_len: u32 = 0u32
+    let out_status: u32 = 0u32
+    let rc = Sys.shm_try_collect(ch.handle, mut buf[0u64..cap], mut out_len, mut out_status)
+    if rc == 0i32 {
+        return .None
+    }
+    if rc < 0i32 {
+        fail Error { code: rc, detail: "shm_try_collect failed: ${rc}" }
+    }
+    let n = out_len.to_u64()
+    let trimmed = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { trimmed.push(buf[i]) }
+    .Some(ShmMessage { code: out_status, payload: trimmed })
+}
+
+/// Blocking round-trip RPC over lock-free shared memory (submit + spin/adaptive wait for reply).
+pub fn ShmChannel.call(ch: ShmChannel, req: [u8], flags: u32, timeout_ms: u32) -> ShmMessage needs { Sys } fails { Error } {
+    let cap = ch.slot_cap
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_len: u32 = 0u32
+    let out_status: u32 = 0u32
+    let rc = Sys.shm_call(ch.handle, req, flags, mut buf[0u64..cap], mut out_len, mut out_status, timeout_ms)
+    if rc != 0i32 {
+        fail Error { code: rc, detail: "shm_call failed: ${rc}" }
+    }
+    let n = out_len.to_u64()
+    let trimmed = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { trimmed.push(buf[i]) }
+    ShmMessage { code: out_status, payload: trimmed }
+}
+
+/// Worker-side poll for the next incoming request (returns `.None` on timeout, fails on close).
+pub fn ShmChannel.poll_request(ch: ShmChannel, timeout_ms: u32) -> Option<ShmMessage> needs { Sys } fails { Error } {
+    let cap = ch.slot_cap
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_len: u32 = 0u32
+    let out_flags: u32 = 0u32
+    let rc = Sys.shm_poll_req(ch.handle, mut buf[0u64..cap], mut out_len, mut out_flags, timeout_ms)
+    if rc == 0i32 {
+        return .None
+    }
+    if rc < 0i32 {
+        fail Error { code: rc, detail: "shm_poll_req failed: ${rc}" }
+    }
+    let n = out_len.to_u64()
+    let trimmed = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { trimmed.push(buf[i]) }
+    .Some(ShmMessage { code: out_flags, payload: trimmed })
+}
+
+/// Worker-side publish of reply bytes + status code back into shared memory.
+pub fn ShmChannel.send_reply(ch: ShmChannel, status: u32, resp: [u8]) needs { Sys } fails { Error } {
+    let rc = Sys.shm_reply(ch.handle, resp, status)
+    if rc != 0i32 {
+        fail Error { code: rc, detail: "shm_reply failed: ${rc}" }
+    }
+}
+
+test "shm channel lock-free submit poll reply collect roundtrip" {
+    provide { Sys } {
+        let path = "/tmp/petard_shm_unit_test.ring"
+        let host_res: Result<ShmChannel, Error> = try { .Ok(ShmChannel.create(path, 65536u64)?) } catch { e => .Err(e) }
+        let .Ok(host) = move host_res else {
+            assert(false)
+            return
+        }
+        let wkr_res: Result<ShmChannel, Error> = try { .Ok(ShmChannel.open(path, 65536u64)?) } catch { e => .Err(e) }
+        let .Ok(wkr) = move wkr_res else {
+            ShmChannel.close_and_unlink(move host)
+            assert(false)
+            return
+        }
+
+        // Round-trip 1
+        let sub_ok = try { host.submit(std.bytes.of_str("ping-shm-1"), 42u32)?; true } catch { Error { .. } => false }
+        assert(sub_ok)
+
+        let req_opt = try { wkr.poll_request(50u32)? } catch { Error { .. } => .None }
+        let .Some(req_msg) = req_opt else {
+            ShmChannel.close(move wkr)
+            ShmChannel.close_and_unlink(move host)
+            assert(false)
+            return
+        }
+        assert(req_msg.code == 42u32)
+        assert(std.text.from_utf8_lossy(req_msg.payload) == "ping-shm-1")
+
+        let rep_ok = try { wkr.send_reply(200u32, std.bytes.of_str("pong-shm-1"))?; true } catch { Error { .. } => false }
+        assert(rep_ok)
+
+        let got_opt = try { host.try_collect(65536u64)? } catch { Error { .. } => .None }
+        let .Some(got_msg) = got_opt else {
+            ShmChannel.close(move wkr)
+            ShmChannel.close_and_unlink(move host)
+            assert(false)
+            return
+        }
+        assert(got_msg.code == 200u32)
+        assert(std.text.from_utf8_lossy(got_msg.payload) == "pong-shm-1")
+
+        // Round-trip 2 (verify sequence increment & empty poll when idle)
+        let idle_opt = try { wkr.poll_request(0u32)? } catch { Error { .. } => .None }
+        assert(idle_opt is .None)
+
+        let sub2 = try { host.submit(std.bytes.of_str("hello-worker-2"), 7u32)?; true } catch { Error { .. } => false }
+        assert(sub2)
+        let req2 = try { wkr.poll_request(10u32)? } catch { Error { .. } => .None }
+        assert(req2 is .Some(_))
+        let rep2 = try { wkr.send_reply(201u32, std.bytes.of_str("ok-2"))?; true } catch { Error { .. } => false }
+        assert(rep2)
+        let got2 = try { host.try_collect(65536u64)? } catch { Error { .. } => .None }
+        match got2 {
+            .Some(m) => {
+                assert(m.code == 201u32)
+                assert(std.text.from_utf8_lossy(m.payload) == "ok-2")
+            }
+            .None => assert(false)
+        }
+
+        ShmChannel.close(move wkr)
+        ShmChannel.close_and_unlink(move host)
+    }
+}

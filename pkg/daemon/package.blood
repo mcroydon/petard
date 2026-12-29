@@ -1,6 +1,6 @@
 Package {
     name: "daemon"
-    version: "0.3.3"
+    version: "0.3.5"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "abi" }

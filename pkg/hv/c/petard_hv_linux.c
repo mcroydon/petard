@@ -15,6 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/kvm.h>
+#if defined(__aarch64__)
+#include <stddef.h>
+#include <asm/ptrace.h>
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -120,6 +124,42 @@ uint64_t petard_hv_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     return (ps > 0) ? (uint64_t)ps : 4096ULL;
 }
+
+int32_t petard_hv_supports_inproc_pool(void) {
+    /* Linux /dev/kvm allows independent concurrent KVM_CREATE_VM handles in one process. */
+    return 1;
+}
+
+#if defined(__aarch64__)
+#define PETARD_ARM64_CORE_REG(field) \
+    (KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | (uint64_t)(offsetof(struct kvm_regs, field) / sizeof(uint32_t)))
+
+#define PETARD_ARM64_SYS_REG(op0, op1, crn, crm, op2) \
+    (KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM64_SYSREG | \
+     (((uint64_t)(op0) << KVM_REG_ARM64_SYSREG_OP0_SHIFT) & KVM_REG_ARM64_SYSREG_OP0_MASK) | \
+     (((uint64_t)(op1) << KVM_REG_ARM64_SYSREG_OP1_SHIFT) & KVM_REG_ARM64_SYSREG_OP1_MASK) | \
+     (((uint64_t)(crn) << KVM_REG_ARM64_SYSREG_CRN_SHIFT) & KVM_REG_ARM64_SYSREG_CRN_MASK) | \
+     (((uint64_t)(crm) << KVM_REG_ARM64_SYSREG_CRM_SHIFT) & KVM_REG_ARM64_SYSREG_CRM_MASK) | \
+     (((uint64_t)(op2) << KVM_REG_ARM64_SYSREG_OP2_SHIFT) & KVM_REG_ARM64_SYSREG_OP2_MASK))
+
+#define PETARD_SYSREG_SCTLR_EL1 PETARD_ARM64_SYS_REG(3, 0, 1, 0, 0)
+#define PETARD_SYSREG_CPACR_EL1 PETARD_ARM64_SYS_REG(3, 0, 1, 0, 2)
+#define PETARD_SYSREG_ESR_EL1   PETARD_ARM64_SYS_REG(3, 0, 5, 2, 0)
+#define PETARD_SYSREG_FAR_EL1   PETARD_ARM64_SYS_REG(3, 0, 6, 0, 0)
+
+static int arm64_set_one_reg(int vcpu_fd, uint64_t id, uint64_t val) {
+    struct kvm_one_reg reg = { .id = id, .addr = (uint64_t)(uintptr_t)&val };
+    return (ioctl(vcpu_fd, KVM_SET_ONE_REG, &reg) < 0) ? -errno : 0;
+}
+
+static int arm64_get_one_reg(int vcpu_fd, uint64_t id, uint64_t *out) {
+    uint64_t val = 0;
+    struct kvm_one_reg reg = { .id = id, .addr = (uint64_t)(uintptr_t)&val };
+    if (ioctl(vcpu_fd, KVM_GET_ONE_REG, &reg) < 0) return -errno;
+    *out = val;
+    return 0;
+}
+#endif
 
 uint64_t petard_hv_create(int32_t *out_err) {
     int kvm_fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
@@ -474,6 +514,23 @@ int32_t petard_hv_reset_vcpu(uint64_t handle, uint64_t entry_pc, uint64_t stack_
     regs.rflags = 0x2ULL;
     if (ioctl(vm->vcpu_fd, KVM_SET_REGS, &regs) < 0) return -errno;
     return 0;
+#elif defined(__aarch64__)
+    /* Zero X0..X30, pass boot_info_gpa in X0, enter EL1h with DAIF masked and FP/NEON enabled. */
+    for (uint32_t i = 0; i <= 30; i++) {
+        uint64_t val = (i == 0) ? boot_info_gpa : 0ULL;
+        int rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[i]), val);
+        if (rc < 0) return rc;
+    }
+    int rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.pc), entry_pc);
+    if (rc < 0) return rc;
+    rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.pstate), 0x3C5ULL);
+    if (rc < 0) return rc;
+    rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(sp_el1), stack_top);
+    if (rc < 0) return rc;
+    rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_SYSREG_CPACR_EL1, (3ULL << 20));
+    if (rc < 0) return rc;
+    rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_SYSREG_SCTLR_EL1, 0x00C50838ULL);
+    return rc;
 #else
     (void)entry_pc; (void)stack_top; (void)boot_info_gpa;
     return -ENOSYS;
@@ -489,6 +546,10 @@ int32_t petard_hv_set_ret(uint64_t handle, uint64_t ret0, uint64_t ret1) {
     regs.rax = ret0;
     regs.rdx = ret1;
     return (ioctl(vm->vcpu_fd, KVM_SET_REGS, &regs) < 0) ? -errno : 0;
+#elif defined(__aarch64__)
+    int rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[0]), ret0);
+    if (rc < 0) return rc;
+    return arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[1]), ret1);
 #else
     (void)ret0; (void)ret1;
     return -ENOSYS;
@@ -582,6 +643,52 @@ int32_t petard_hv_run(uint64_t handle, uint64_t timeout_ns, petard_exit_t *out_e
         out_exit->kind = PETARD_EXIT_DATA_ABORT;
         return 0;
     }
+#elif defined(__aarch64__)
+    (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.pc), &out_exit->pc);
+    (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(sp_el1), &out_exit->sp);
+
+    if (vm->run->exit_reason == KVM_EXIT_HYPERCALL) {
+        out_exit->kind = PETARD_EXIT_HYPERCALL;
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[0]), &out_exit->a0);
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[1]), &out_exit->a1);
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[2]), &out_exit->a2);
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[3]), &out_exit->a3);
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[4]), &out_exit->a4);
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[5]), &out_exit->a5);
+        return 0;
+    }
+    if (vm->run->exit_reason == KVM_EXIT_MMIO) {
+        /* Support MMIO hypercall doorbell at 0xF000 in addition to HVC #0x051B. */
+        if (vm->run->mmio.phys_addr == 0x0000F000ULL && vm->run->mmio.is_write) {
+            out_exit->kind = PETARD_EXIT_HYPERCALL;
+            (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[0]), &out_exit->a0);
+            (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[1]), &out_exit->a1);
+            (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[2]), &out_exit->a2);
+            (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[3]), &out_exit->a3);
+            (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[4]), &out_exit->a4);
+            (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[5]), &out_exit->a5);
+            return 0;
+        }
+        out_exit->kind = PETARD_EXIT_DATA_ABORT;
+        out_exit->fault_addr = vm->run->mmio.phys_addr;
+        return 0;
+    }
+    if (vm->run->exit_reason == KVM_EXIT_SYSTEM_EVENT || vm->run->exit_reason == KVM_EXIT_HLT) {
+        out_exit->kind = PETARD_EXIT_HALT;
+        return 0;
+    }
+    if (vm->run->exit_reason == KVM_EXIT_FAIL_ENTRY || vm->run->exit_reason == KVM_EXIT_INTERNAL_ERROR) {
+        uint64_t esr = 0, far = 0;
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_SYSREG_ESR_EL1, &esr);
+        (void)arm64_get_one_reg(vm->vcpu_fd, PETARD_SYSREG_FAR_EL1, &far);
+        out_exit->syndrome = esr;
+        out_exit->fault_addr = far;
+        uint32_t ec = (uint32_t)((esr >> 26) & 0x3FULL);
+        if (ec == 0x20u || ec == 0x21u) out_exit->kind = PETARD_EXIT_INSN_ABORT;
+        else if (ec == 0x24u || ec == 0x25u) out_exit->kind = PETARD_EXIT_DATA_ABORT;
+        else out_exit->kind = PETARD_EXIT_ILLEGAL_INSN;
+        return 0;
+    }
 #endif
     out_exit->kind = PETARD_EXIT_UNKNOWN;
     out_exit->syndrome = vm->run->exit_reason;
@@ -601,6 +708,18 @@ int32_t petard_hv_save_vcpu(uint64_t handle, petard_vcpu_state_t *out_state) {
     out_state->gprs[8] = r.r9;  out_state->gprs[9] = r.r10; out_state->gprs[10] = r.r11; out_state->gprs[11] = r.r12;
     out_state->gprs[12] = r.r13; out_state->gprs[13] = r.r14; out_state->gprs[14] = r.r15;
     return 0;
+#elif defined(__aarch64__)
+    int rc = arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.pc), &out_state->pc);
+    if (rc < 0) return rc;
+    rc = arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(sp_el1), &out_state->sp);
+    if (rc < 0) return rc;
+    rc = arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.pstate), &out_state->pstate);
+    if (rc < 0) return rc;
+    for (uint32_t i = 0; i <= 30; i++) {
+        rc = arm64_get_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[i]), &out_state->gprs[i]);
+        if (rc < 0) return rc;
+    }
+    return 0;
 #else
     (void)vm;
     return -ENOSYS;
@@ -619,6 +738,18 @@ int32_t petard_hv_restore_vcpu(uint64_t handle, const petard_vcpu_state_t *state
     r.r9  = state->gprs[8]; r.r10 = state->gprs[9]; r.r11 = state->gprs[10]; r.r12 = state->gprs[11];
     r.r13 = state->gprs[12]; r.r14 = state->gprs[13]; r.r15 = state->gprs[14];
     return (ioctl(vm->vcpu_fd, KVM_SET_REGS, &r) < 0) ? -errno : 0;
+#elif defined(__aarch64__)
+    int rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.pc), state->pc);
+    if (rc < 0) return rc;
+    rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(sp_el1), state->sp);
+    if (rc < 0) return rc;
+    rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.pstate), state->pstate);
+    if (rc < 0) return rc;
+    for (uint32_t i = 0; i <= 30; i++) {
+        rc = arm64_set_one_reg(vm->vcpu_fd, PETARD_ARM64_CORE_REG(regs.regs[i]), state->gprs[i]);
+        if (rc < 0) return rc;
+    }
+    return 0;
 #else
     (void)vm;
     return -ENOSYS;

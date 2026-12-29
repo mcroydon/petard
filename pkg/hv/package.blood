@@ -1,13 +1,13 @@
 Package {
     name: "hv"
-    version: "0.3.3"
+    version: "0.3.5"
     deps: [
         Dep { name: "abi" }
     ]
     ffi: Ffi {
         symbols: ["petard_hv_*"]
         common: Link {
-            c_sources: ["c/petard_pool.c"]
+            c_sources: ["c/petard_pool.c", "c/petard_shm.c"]
             include_dirs: ["c"]
             c_flags: ["-O2", "-Wall", "-Wextra"]
         }

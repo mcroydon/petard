@@ -37,6 +37,8 @@ pub linear struct DirectRuntime {
     pub apps: Vec<LoadedApp>
     priv first_vm_idx: Option<u64>
     priv hot: Vec<HotVm>
+    priv next_slot: u64
+    pub pool_slots: u64
     pub bridge: petard.HostBridge
     pub metrics: Metrics
     pub kv_kind: str
@@ -59,11 +61,22 @@ priv fn DirectResponse.simple(code: u32, content_type: str, body: [u8]) -> Direc
     }
 }
 
-/// Loads all apps from `config`, pre-warms the first compute app's hardware microVM + snapshot,
+/// Loads all apps from `config`, pre-warms 1 hardware microVM + snapshot,
 /// and returns a ready `DirectRuntime`.
 pub fn DirectRuntime.load(move config: Config, kv_kind_label: str) -> DirectRuntime needs {
     hv.Sys, std.sys.Fs, std.sys.Clock
 } fails { DirectError } {
+    DirectRuntime.load_pool(move config, kv_kind_label, 1u64)?
+}
+
+/// Loads all apps from `config` and pre-warms `requested_slots` independent in-process hardware
+/// microVMs on Linux `/dev/kvm` (automatically clamping to 1 in-process VM on macOS Hypervisor.framework,
+/// where multi-core scaling uses `hv.ShmChannel` child worker processes).
+pub fn DirectRuntime.load_pool(move config: Config, kv_kind_label: str, requested_slots: u64) -> DirectRuntime needs {
+    hv.Sys, std.sys.Fs, std.sys.Clock
+} fails { DirectError } {
+    let clamped = if requested_slots == 0u64 { 1u64 } else if requested_slots > 16u64 { 16u64 } else { requested_slots }
+    let pool_slots = if hv.supports_inproc_pool() { clamped } else { 1u64 }
     let specs = Vec.new<AppSpec>()
     for s in move config.apps {
         specs.push(move s)
@@ -133,17 +146,19 @@ pub fn DirectRuntime.load(move config: Config, kv_kind_label: str) -> DirectRunt
         })
     }
 
-    let hot = Vec.with_capacity<HotVm>(1u64)
+    let hot = Vec.with_capacity<HotVm>(pool_slots)
     if first_vm_idx is .Some(vidx) {
-        let loaded = try {
-            load_hot_vm(apps[vidx])?
-        } catch {
-            petard.SandboxError { detail } => {
-                consume_hot_vec(move hot)
-                fail DirectError { detail: "initial VM load failed: ${detail}" }
+        for _ in 0u64..pool_slots {
+            let loaded = try {
+                load_hot_vm(apps[vidx])?
+            } catch {
+                petard.SandboxError { detail } => {
+                    consume_hot_vec(move hot)
+                    fail DirectError { detail: "initial VM load failed: ${detail}" }
+                }
             }
+            hot.push(move loaded)
         }
-        hot.push(move loaded)
     }
 
     let mapped_kb: u64 = if hot.len() > 0u64 { hot[0u64].sb.plan.total_mapped_bytes / 1024u64 } else { 0u64 }
@@ -176,6 +191,8 @@ pub fn DirectRuntime.load(move config: Config, kv_kind_label: str) -> DirectRunt
         apps: move apps
         first_vm_idx: first_vm_idx
         hot: move hot
+        next_slot: 0u64
+        pool_slots: pool_slots
         bridge: move bridge
         metrics: move metrics
         kv_kind: kv_kind_label.clone()
@@ -487,11 +504,12 @@ pub fn DirectRuntime.dispatch_with_storage(
 
     // Control plane endpoints
     if req.method == "GET" && req_path == "/health" {
-        let h_json = "{\"ok\":true,\"mode\":\"direct\",\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${rt.apps.len()},\"kv_backend\":\"${rt.kv_kind}\",\"worker_id\":0,\"pool_workers\":1,\"mapped_kb\":${rt.metrics.mapped_kb},\"snap_kb\":${rt.metrics.snap_kb}}\n"
+        let inproc = if hv.supports_inproc_pool() { "true" } else { "false" }
+        let h_json = "{\"ok\":true,\"mode\":\"direct\",\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${rt.apps.len()},\"kv_backend\":\"${rt.kv_kind}\",\"worker_id\":0,\"pool_workers\":${rt.pool_slots},\"inproc_pool\":${inproc},\"mapped_kb\":${rt.metrics.mapped_kb},\"snap_kb\":${rt.metrics.snap_kb}}\n"
         return DirectResponse.simple(200u32, "application/json", std.bytes.of_str(h_json))
     }
     if req.method == "GET" && req_path == "/v1/metrics" {
-        let m_json = render_metrics_json(rt.metrics, rt.apps, rt.bridge, std.sys.Clock.now(), abi.arch_name(hv.host_arch()), rt.kv_kind, 0u64, 1u64)
+        let m_json = render_metrics_json(rt.metrics, rt.apps, rt.bridge, std.sys.Clock.now(), abi.arch_name(hv.host_arch()), rt.kv_kind, 0u64, rt.pool_slots)
         return DirectResponse.simple(200u32, "application/json", std.bytes.of_str("${m_json}\n"))
     }
     if req.method == "GET" && req_path == "/v1/apps" {
@@ -550,25 +568,55 @@ pub fn DirectRuntime.dispatch_with_storage(
     }
 
     let t0 = std.sys.Clock.now()
-    let need_swap = if rt.hot.len() > 0u64 {
-        rt.hot[0u64].guest_image_path != rt.apps[idx].guest_image_path
-    } else {
-        true
-    }
-    let vm_ready = if need_swap {
-        clear_hot_vec(mut rt.hot)
-        try {
-            let loaded_vm = load_hot_vm(rt.apps[idx])?
-            rt.metrics.vm_swaps = rt.metrics.vm_swaps + 1u64
-            rt.metrics.mapped_kb = loaded_vm.sb.plan.total_mapped_bytes / 1024u64
-            rt.metrics.snap_kb = loaded_vm.snap.size_bytes() / 1024u64
-            rt.hot.push(move loaded_vm)
-            true
-        } catch {
-            petard.SandboxError { .. } => false
+    // Select a warm VM slot matching this app's guest image (or round-robin across Linux KVM slots).
+    let active_slot: u64 = 0u64
+    let matched_slot: Option<u64> = if rt.hot.len() > 0u64 {
+        let start = rt.next_slot % rt.hot.len()
+        rt.next_slot = rt.next_slot + 1u64
+        for step in 0u64..rt.hot.len() {
+            let s = (start + step) % rt.hot.len()
+            if rt.hot[s].guest_image_path == rt.apps[idx].guest_image_path {
+                break .Some(s)
+            }
+        } else {
+            .None
         }
     } else {
-        try { rt.hot[0u64].sb.restore(rt.hot[0u64].snap)?; true } catch { petard.SandboxError { .. } => false }
+        .None
+    }
+    let vm_ready = match matched_slot {
+        .Some(s) => {
+            active_slot = s
+            try { rt.hot[s].sb.restore(rt.hot[s].snap)?; true } catch { petard.SandboxError { .. } => false }
+        }
+        .None => {
+            if rt.hot.len() < rt.pool_slots {
+                try {
+                    let loaded_vm = load_hot_vm(rt.apps[idx])?
+                    rt.metrics.vm_swaps = rt.metrics.vm_swaps + 1u64
+                    rt.metrics.mapped_kb = loaded_vm.sb.plan.total_mapped_bytes / 1024u64
+                    rt.metrics.snap_kb = loaded_vm.snap.size_bytes() / 1024u64
+                    active_slot = rt.hot.len()
+                    rt.hot.push(move loaded_vm)
+                    true
+                } catch {
+                    petard.SandboxError { .. } => false
+                }
+            } else {
+                clear_hot_vec(mut rt.hot)
+                try {
+                    let loaded_vm = load_hot_vm(rt.apps[idx])?
+                    rt.metrics.vm_swaps = rt.metrics.vm_swaps + 1u64
+                    rt.metrics.mapped_kb = loaded_vm.sb.plan.total_mapped_bytes / 1024u64
+                    rt.metrics.snap_kb = loaded_vm.snap.size_bytes() / 1024u64
+                    active_slot = 0u64
+                    rt.hot.push(move loaded_vm)
+                    true
+                } catch {
+                    petard.SandboxError { .. } => false
+                }
+            }
+        }
     }
     let t1 = std.sys.Clock.now()
 
@@ -588,9 +636,9 @@ pub fn DirectRuntime.dispatch_with_storage(
     }
 
     rt.bridge.kv_namespace = rt.apps[idx].kv_namespace.clone()
-    rt.hot[0u64].sb.pol = clone_policy(rt.apps[idx].pol)
+    rt.hot[active_slot].sb.pol = clone_policy(rt.apps[idx].pol)
     let run_res: Option<petard.RunResult> = try {
-        .Some(rt.hot[0u64].sb.run_with_storage(guest_input, mut rt.bridge, on_kv_get, on_kv_set, on_r2_get, on_r2_put, on_r2_del, on_sql_query)?)
+        .Some(rt.hot[active_slot].sb.run_with_storage(guest_input, mut rt.bridge, on_kv_get, on_kv_set, on_r2_get, on_r2_put, on_r2_del, on_sql_query)?)
     } catch {
         petard.SandboxError { .. } => .None
     }
@@ -695,5 +743,154 @@ pub fn DirectRuntime.dispatch_with_storage(
         let log_s = bytes_lossy(res.logs)
         let resp_json = "{\"ok\":${ok},\"app\":\"${json_esc(rt.apps[idx].name)}\",\"status\":\"${json_esc(lbl)}\",\"output\":\"${json_esc(out_s)}\",\"logs\":\"${json_esc(log_s)}\",\"hypercalls\":${res.hypercalls},\"restore_us\":${restore_us},\"run_us\":${run_us}}\n"
         DirectResponse.simple(200u32, "application/json", std.bytes.of_str(resp_json))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Parse Binary Framing for `DirectRequest` / `DirectResponse` over `hv.ShmChannel`
+// ---------------------------------------------------------------------------
+
+priv fn shm_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn shm_push_u64(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 { out.push(((v >> (i * 8u64)) & 0xffu64).to_u8()) }
+}
+
+priv fn shm_push_bytes(mut out: Vec<u8>, data: [u8]) {
+    shm_push_u32(mut out, data.len().to_u32())
+    for i in 0u64..data.len() { out.push(data[i]) }
+}
+
+priv fn shm_push_str(mut out: Vec<u8>, s: str) {
+    shm_push_bytes(mut out, std.bytes.of_str(s))
+}
+
+priv fn shm_read_u32(buf: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len() { return .None }
+    let v = buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+    pos = pos + 4u64
+    .Some(v)
+}
+
+priv fn shm_read_u64(buf: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 8u64 > buf.len() { return .None }
+    let v = 0u64
+    for i in 0u64..8u64 { v = v | (buf[pos + i].to_u64() << (i * 8u64)) }
+    pos = pos + 8u64
+    .Some(v)
+}
+
+priv fn shm_read_bytes(buf: [u8], mut pos: u64) -> Option<Vec<u8>> {
+    let .Some(n32) = shm_read_u32(buf, mut pos) else { return .None }
+    let n = n32.to_u64()
+    if pos + n > buf.len() { return .None }
+    let out = Vec.with_capacity<u8>(n)
+    for i in pos..(pos + n) { out.push(buf[i]) }
+    pos = pos + n
+    .Some(out)
+}
+
+priv fn shm_read_str(buf: [u8], mut pos: u64) -> Option<str> {
+    let .Some(bs) = shm_read_bytes(buf, mut pos) else { return .None }
+    .Some(std.text.from_utf8_lossy(bs))
+}
+
+/// Encodes a parsed `DirectRequest` into compact binary framing for `hv.ShmChannel`.
+pub fn encode_direct_request_shm(req: DirectRequest) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64u64 + req.body.len())
+    shm_push_str(mut out, req.method)
+    shm_push_str(mut out, req.raw_target)
+    shm_push_str(mut out, req.host)
+    shm_push_str(mut out, req.headers_block)
+    shm_push_bytes(mut out, req.body)
+    out
+}
+
+/// Decodes a binary `DirectRequest` received over `hv.ShmChannel`.
+pub fn decode_direct_request_shm(raw: [u8]) -> Option<DirectRequest> {
+    let pos = 0u64
+    let .Some(method) = shm_read_str(raw, mut pos) else { return .None }
+    let .Some(raw_target) = shm_read_str(raw, mut pos) else { return .None }
+    let .Some(host) = shm_read_str(raw, mut pos) else { return .None }
+    let .Some(headers_block) = shm_read_str(raw, mut pos) else { return .None }
+    let .Some(body) = shm_read_bytes(raw, mut pos) else { return .None }
+    .Some(DirectRequest { method, raw_target, host, headers_block, body })
+}
+
+/// Encodes a `DirectResponse` into compact binary framing for `hv.ShmChannel`.
+pub fn encode_direct_response_shm(resp: DirectResponse) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64u64 + resp.body.len())
+    shm_push_u32(mut out, resp.status_code)
+    shm_push_u64(mut out, resp.content_length)
+    out.push(if resp.is_head { 1u8 } else { 0u8 })
+    shm_push_str(mut out, resp.status_line)
+    shm_push_str(mut out, resp.content_type)
+    shm_push_str(mut out, resp.extra_headers)
+    shm_push_bytes(mut out, resp.body)
+    out
+}
+
+/// Decodes a binary `DirectResponse` received over `hv.ShmChannel`.
+pub fn decode_direct_response_shm(raw: [u8]) -> Option<DirectResponse> {
+    let pos = 0u64
+    let .Some(status_code) = shm_read_u32(raw, mut pos) else { return .None }
+    let .Some(content_length) = shm_read_u64(raw, mut pos) else { return .None }
+    if pos >= raw.len() { return .None }
+    let is_head = raw[pos] != 0u8
+    pos = pos + 1u64
+    let .Some(status_line) = shm_read_str(raw, mut pos) else { return .None }
+    let .Some(content_type) = shm_read_str(raw, mut pos) else { return .None }
+    let .Some(extra_headers) = shm_read_str(raw, mut pos) else { return .None }
+    let .Some(body) = shm_read_bytes(raw, mut pos) else { return .None }
+    .Some(DirectResponse { status_code, status_line, content_type, extra_headers, body, content_length, is_head })
+}
+
+test "direct shm binary request and response roundtrip" {
+    let req = DirectRequest {
+        method: "POST"
+        raw_target: "/api/echo?x=1"
+        host: "127.0.0.1:8080"
+        headers_block: "Content-Type: text/plain\nX-Test: yes\n"
+        body: std.bytes.of_str("hello-shm")
+    }
+    let enc_req = encode_direct_request_shm(req)
+    match decode_direct_request_shm(enc_req) {
+        .Some(dec) => {
+            assert(dec.method == "POST")
+            assert(dec.raw_target == "/api/echo?x=1")
+            assert(dec.host == "127.0.0.1:8080")
+            assert(std.text.from_utf8_lossy(dec.body) == "hello-shm")
+        }
+        .None => assert(false)
+    }
+
+    let resp = DirectResponse {
+        status_code: 201u32
+        status_line: "201 Created"
+        content_type: "application/json"
+        extra_headers: "X-Worker: 2\r\n"
+        body: std.bytes.of_str("{\"ok\":true}")
+        content_length: 11u64
+        is_head: false
+    }
+    let enc_resp = encode_direct_response_shm(resp)
+    match decode_direct_response_shm(enc_resp) {
+        .Some(dec) => {
+            assert(dec.status_code == 201u32)
+            assert(dec.status_line == "201 Created")
+            assert(dec.content_type == "application/json")
+            assert(dec.extra_headers == "X-Worker: 2\r\n")
+            assert(dec.content_length == 11u64)
+            assert(std.text.from_utf8_lossy(dec.body) == "{\"ok\":true}")
+        }
+        .None => assert(false)
     }
 }

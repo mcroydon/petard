@@ -61,6 +61,10 @@ uint32_t petard_hv_arch(void);
 /* Return host hardware page size (16384 on Apple Silicon, 4096 on x86_64). */
 uint64_t petard_hv_page_size(void);
 
+/* Return 1 if host hypervisor supports multiple concurrent VMs in one process (Linux KVM),
+ * or 0 if VMs are process-scoped (macOS Hypervisor.framework -> use ShmChannel worker pool). */
+int32_t petard_hv_supports_inproc_pool(void);
+
 /* Create a new VM + 1 vCPU. Returns opaque non-zero handle or 0 on error. */
 uint64_t petard_hv_create(int32_t *out_err);
 
@@ -101,5 +105,16 @@ int32_t petard_hv_snapshot_ram_restore(uint64_t handle, const uint8_t *src, size
 int32_t petard_hv_spawn_child(const uint8_t *argv_nul, size_t len);
 int32_t petard_hv_stop_child(int32_t pid);
 int32_t petard_hv_unlink_path(const uint8_t *path, size_t len);
+
+/* Lock-free mmap shared-memory ring IPC (implemented in petard_shm.c). */
+uint64_t petard_hv_shm_create(const uint8_t *path, size_t path_len, uint64_t slot_cap);
+uint64_t petard_hv_shm_open(const uint8_t *path, size_t path_len);
+void petard_hv_shm_close(uint64_t handle, int32_t unlink_file);
+int32_t petard_hv_shm_submit(uint64_t handle, const uint8_t *req, size_t req_len, uint32_t flags);
+int32_t petard_hv_shm_try_collect(uint64_t handle, uint8_t *dst, size_t dst_cap, uint32_t *out_len, uint32_t *out_status);
+int32_t petard_hv_shm_call(uint64_t handle, const uint8_t *req, size_t req_len, uint32_t flags,
+                           uint8_t *dst, size_t dst_cap, uint32_t *out_len, uint32_t *out_status, uint32_t timeout_ms);
+int32_t petard_hv_shm_poll_req(uint64_t handle, uint8_t *dst, size_t dst_cap, uint32_t *out_len, uint32_t *out_flags, uint32_t timeout_ms);
+int32_t petard_hv_shm_reply(uint64_t handle, const uint8_t *resp, size_t resp_len, uint32_t status);
 
 #endif

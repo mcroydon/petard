@@ -30,10 +30,13 @@
 - [x] **Direct Blood-to-Blood embedding (`DirectRuntime`):** zero-socket in-process dispatch for `bloodmist` (`dispatch_with_storage`) with direct KV, `b4` R2 (`HOST_FN_R2_GET/PUT/DEL`), and `bloodrow` SQL (`HOST_FN_SQL_QUERY`) hypercalls
 - [x] **Wasm & Lua storage bindings:** `petard_r2_get/put/del` + `petard_sql_query` imports in `wasm_guest.c` and `r2_get/put/del` + `sql_query` builtins in `lua_guest.c` gated by `allow_r2` / `allow_sql` manifest policies
 
-## v0.3.4+ — Live App Hot-Swap, Triggers, Multi-Core Pools & Linux ARM64 KVM
-- [ ] **Live app upsert/remove & trigger manifest fields (`v0.3.4`):** `DirectRuntime.upsert_app` / `remove_app` / `reload_app` for zero-downtime hot-reload & live deploy, plus `crons`, `queues`, and `rate_limit_rpm` fields in `workers.toml`
-- [ ] **Single-binary multi-core VM pools:** Linux `/dev/kvm` in-process N-VM worker pool (`KVM_CREATE_VM` × N) and macOS Apple Silicon HVF lock-free `mmap` shared-memory ring IPC across child worker processes
-- [ ] **Linux ARM64 `/dev/kvm` backend** (AWS Graviton / Ampere / ARM64 edge nodes) and dirty-page incremental snapshot restore
+## v0.3.4 – v0.3.5 — Live App Hot-Swap, Triggers, Multi-Core Pools & Linux ARM64 KVM ✅ (Current)
+- [x] **Live app upsert/remove & trigger manifest fields (`v0.3.4`):** `DirectRuntime.upsert_app` / `remove_app` / `reload_app_from_disk` for zero-downtime hot-reload & live deploy, plus `crons`, `queues`, and `rate_limit_rpm` fields in `workers.toml`
+- [x] **Single-binary multi-core VM pools (`v0.3.5`):** Linux `/dev/kvm` in-process N-VM worker pool (`DirectRuntime.load_pool`) and macOS Apple Silicon HVF lock-free `mmap` shared-memory ring IPC (`pkg/hv/shm.blood` `ShmChannel`) across child worker processes
+- [x] **Linux ARM64 `/dev/kvm` backend (`v0.3.5`):** Full `aarch64` `KVM_SET_ONE_REG`/`KVM_GET_ONE_REG` EL1h vCPU reset, hypercall/abort decoding, and snapshot save/restore for AWS Graviton / Ampere / ARM64 Linux hosts
+
+## Backlog
+- [ ] Dirty-page incremental snapshot restore (`KVM_GET_DIRTY_LOG`)
 - [ ] **WASI Preview 1** support and expanded Lua stdlib (`table`, `string`, `math`, JSON)
 - [ ] **Independent threat-model & hypervisor boundary audit**
 

@@ -36,6 +36,7 @@ pub extern service Sys {
     fn available() -> i32 = "petard_hv_available"
     fn arch() -> u32 = "petard_hv_arch"
     fn page_size() -> u64 = "petard_hv_page_size"
+    fn supports_inproc_pool() -> i32 = "petard_hv_supports_inproc_pool"
     fn create(mut out_err: i32) -> u64 = "petard_hv_create"
     fn destroy(handle: u64) = "petard_hv_destroy"
     fn map_region(handle: u64, gpa: u64, size: u64, perms: u32) -> i32 = "petard_hv_map_region"
@@ -52,6 +53,14 @@ pub extern service Sys {
     fn spawn_child(argv_nul: [u8]) -> i32 = "petard_hv_spawn_child"
     fn stop_child(pid: i32) -> i32 = "petard_hv_stop_child"
     fn unlink_path(path: [u8]) -> i32 = "petard_hv_unlink_path"
+    fn shm_create(path: [u8], slot_cap: u64) -> u64 = "petard_hv_shm_create"
+    fn shm_open(path: [u8]) -> u64 = "petard_hv_shm_open"
+    fn shm_close(handle: u64, unlink_file: i32) = "petard_hv_shm_close"
+    fn shm_submit(handle: u64, req: [u8], flags: u32) -> i32 = "petard_hv_shm_submit"
+    fn shm_try_collect(handle: u64, mut dst: [u8], mut out_len: u32, mut out_status: u32) -> i32 = "petard_hv_shm_try_collect"
+    fn shm_call(handle: u64, req: [u8], flags: u32, mut dst: [u8], mut out_len: u32, mut out_status: u32, timeout_ms: u32) -> i32 = "petard_hv_shm_call"
+    fn shm_poll_req(handle: u64, mut dst: [u8], mut out_len: u32, mut out_flags: u32, timeout_ms: u32) -> i32 = "petard_hv_shm_poll_req"
+    fn shm_reply(handle: u64, resp: [u8], status: u32) -> i32 = "petard_hv_shm_reply"
 }
 
 /// Owned hardware microVM handle (must be closed via `vm.close()`).
@@ -69,6 +78,10 @@ pub fn host_arch() -> u32 needs { Sys } {
 
 pub fn host_page_size() -> u64 needs { Sys } {
     Sys.page_size()
+}
+
+pub fn supports_inproc_pool() -> bool needs { Sys } {
+    Sys.supports_inproc_pool() != 0i32
 }
 
 pub fn spawn_worker_process(argv: [str]) -> i32 needs { Sys } fails { Error } {

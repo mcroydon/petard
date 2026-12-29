@@ -88,6 +88,11 @@ uint64_t petard_hv_page_size(void) {
     return (ps > 0) ? (uint64_t)ps : 16384ULL;
 }
 
+int32_t petard_hv_supports_inproc_pool(void) {
+    /* Apple Hypervisor.framework scopes hv_vm_create() to one VM per process. */
+    return 0;
+}
+
 uint64_t petard_hv_create(int32_t *out_err) {
     hv_return_t r = hv_vm_create(NULL);
     if (r != HV_SUCCESS) {

@@ -2,6 +2,13 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.3.5] - 2026-12-29
+
+### Added
+- **Complete Linux ARM64 `/dev/kvm` Backend (`pkg/hv/c/petard_hv_linux.c`):** Implemented full `#if defined(__aarch64__)` vCPU register reset (`KVM_SET_ONE_REG` for `X0..X30`, `PC`, `SP_EL1`, `PSTATE=EL1h`, `CPACR_EL1` FP/NEON, `SCTLR_EL1`), `petard_hv_set_ret`, `petard_hv_run` (`KVM_EXIT_HYPERCALL`, `0xF000` MMIO hypercall doorbell, `KVM_EXIT_SYSTEM_EVENT`/`HLT`, `ESR_EL1`/`FAR_EL1` abort decoding), and full vCPU snapshot save/restore (`petard_hv_save_vcpu`/`restore_vcpu`).
+- **Lock-Free `mmap` Shared-Memory Ring IPC (`pkg/hv/c/petard_shm.c`, `pkg/hv/shm.blood`):** Added cache-line-aligned C11 acquire/release atomic `ShmChannel` (`create`, `open`, `submit`, `try_collect`, `call`, `poll_request`, `send_reply`, `close`, `close_and_unlink`) plus compact binary `DirectRequest`/`DirectResponse` SHM codecs in `pkg/daemon/direct.blood` for zero-copy multi-process Apple Silicon HVF scaling.
+- **In-Process Multi-VM Pool (`DirectRuntime.load_pool`, `hv.supports_inproc_pool`):** Pre-warms `N` independent hardware microVMs inside one process on Linux `/dev/kvm` (`KVM_CREATE_VM` × N) with round-robin warm-slot dispatch, while automatically clamping to 1 in-process VM on macOS Hypervisor.framework (where multi-core hosts pair with `hv.ShmChannel` worker processes).
+
 ## [0.3.4] - 2026-12-29
 
 ### Added
