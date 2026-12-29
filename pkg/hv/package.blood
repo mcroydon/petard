@@ -1,6 +1,6 @@
 Package {
     name: "hv"
-    version: "0.3.1"
+    version: "0.3.2"
     deps: [
         Dep { name: "abi" }
     ]

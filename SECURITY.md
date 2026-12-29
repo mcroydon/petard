@@ -26,4 +26,4 @@ Petard isolates untrusted guest workloads using **CPU hardware virtualization** 
 
 ## Status
 
-Petard is an experimental systems project built on Blood `0.0.25`. It has not yet undergone an independent third-party security audit; treat it accordingly for production multi-tenant deployments.
+Petard is an experimental systems project built on Blood `0.0.26`. It has not yet undergone an independent third-party security audit; treat it accordingly for production multi-tenant deployments.

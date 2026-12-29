@@ -2,6 +2,13 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.3.2] - 2026-12-28
+
+Built and verified on **Blood `0.0.26`**.
+
+### Changed
+- **Blood `0.0.26` toolchain upgrade**: Updated `workspace.blood`, `README.md`, `SECURITY.md`, package versions, and SHA-pinned `setup-blood` workflows (`ci.yml`, `release.yml`) to Blood `0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`).
+
 ## [0.3.1] - 2026-12-28
 
 ### Added

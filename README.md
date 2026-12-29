@@ -2,7 +2,7 @@
 
 > *"For 'tis the sport to have the enginer hoist with his own petard."*
 
-**Petard** is a sub-millisecond, OS-less, hardware-isolated **nano-VMM** written in **Blood `0.0.25`** (MIT licensed), inspired by Microsoft Hyperlight.
+**Petard** is a sub-millisecond, OS-less, hardware-isolated **nano-VMM** written in **Blood `0.0.26`** (MIT licensed), inspired by Microsoft Hyperlight.
 
 Instead of booting a full Linux kernel, rootfs, or virtualized PCI/virtio devices, Petard loads freestanding native binaries (ELF64, Mach-O 64-bit, or flat binary) — or embedded freestanding **Lua** and **WebAssembly** runtimes — directly into hardware-virtualized guest memory via **Apple Silicon `Hypervisor.framework`** (macOS ARM64) and **Linux `/dev/kvm`** (x86_64 & ARM64).
 
