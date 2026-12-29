@@ -61,13 +61,8 @@ typedef struct {
 } petard_shm_t;
 
 static inline void cpu_relax(void) {
-#if defined(__aarch64__) || defined(__arm64__)
-    __asm__ __volatile__("yield" ::: "memory");
-#elif defined(__x86_64__)
-    __asm__ __volatile__("pause" ::: "memory");
-#else
+    /* Pure C11 barrier — avoids GNU inline asm (disabled by Blood external-FFI sandbox). */
     atomic_thread_fence(memory_order_seq_cst);
-#endif
 }
 
 static uint64_t mono_ns(void) {

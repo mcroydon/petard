@@ -2,6 +2,11 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.3.6] - 2026-12-29
+
+### Fixed
+- **External-FFI C11 Compatibility (`pkg/hv/c/petard_shm.c`):** Replaced GNU inline asm `yield`/`pause` in `cpu_relax()` with pure C11 `atomic_thread_fence(memory_order_seq_cst)` so external Blood consumers compiling `petard` with `-fno-gnu-inline-asm` build cleanly.
+
 ## [0.3.5] - 2026-12-29
 
 ### Added
