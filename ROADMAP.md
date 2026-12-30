@@ -35,9 +35,12 @@
 - [x] **Single-binary multi-core VM pools (`v0.3.5`):** Linux `/dev/kvm` in-process N-VM worker pool (`DirectRuntime.load_pool`) and macOS Apple Silicon HVF lock-free `mmap` shared-memory ring IPC (`pkg/hv/shm.blood` `ShmChannel`) across child worker processes
 - [x] **Linux ARM64 `/dev/kvm` backend (`v0.3.5`):** Full `aarch64` `KVM_SET_ONE_REG`/`KVM_GET_ONE_REG` EL1h vCPU reset, hypercall/abort decoding, and snapshot save/restore for AWS Graviton / Ampere / ARM64 Linux hosts
 
+## v0.3.7 — WASI Preview 1, Expanded Lua Stdlib & Dirty-Page Incremental Snapshots ✅ (Current)
+- [x] **WASI Preview 1 (`guests/runtimes/wasm_guest.c`):** `wasi_snapshot_preview1` (`fd_write`, `fd_read`, `clock_time_get`, `clock_res_get`, `random_get`, `environ_sizes_get`, `environ_get`, `args_sizes_get`, `args_get`, `proc_exit`, `fd_fdstat_get`, `fd_prestat_get`, `fd_close`, `fd_seek`, `sched_yield`) mapping HTTP request body → stdin, stdout → HTTP response, stderr → logs, and HTTP metadata → CGI/WASI env vars under capability-gated policy
+- [x] **Expanded Lua Stdlib (`guests/runtimes/lua_guest.c`):** Full Lua tables (`{ ... }`, `t.k`, `t[k]`, `#t`), `string.*`, `table.*`, `math.*`, native `json.encode` / `json.decode`, `type`, `random_hex`, and `break`
+- [x] **Dirty-Page Incremental Snapshot Restore (`pkg/hv/c/petard_hv_macos.c` + `petard_hv_linux.c`):** Linux `KVM_MEM_LOG_DIRTY_PAGES` + `KVM_GET_DIRTY_LOG` and Apple Silicon HVF stage-2 write-protect dirty bitmaps with coalesced `hv_vm_protect` — cutting `hello.bin` warm restore+run P50 from **23.5 µs → 9.0 µs** (**103,000+ runs/sec**) with **97–98.75% of RAM untouched** (`hv.DirtyStats` + `DirectRuntime.dirty_stats`)
+
 ## Backlog
-- [ ] **Dirty-page incremental snapshot restore:** `KVM_GET_DIRTY_LOG` on Linux and write-fault tracking on macOS HVF for 5–10× faster multi-MB Wasm restores
-- [ ] **WASI Preview 1** (`fd_write`, `clock_time_get`, `random_get`, `environ_get`, `args_get`, `proc_exit`) and expanded Lua stdlib (`table`, `string`, `math`, JSON encode/decode)
 - [ ] **Independent threat-model & hypervisor boundary audit**
 
 ## Explicit Non-Goals

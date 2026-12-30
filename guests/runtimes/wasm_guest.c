@@ -127,6 +127,44 @@ static uint32_t g_resp_hdrs_cap = 0;
 static uint8_t *g_out_buf = 0;
 static uint32_t g_out_len = 0;
 static uint32_t g_out_cap = 0;
+static uint32_t g_stdin_pos = 0;
+
+/* WASI Preview 1 errno constants */
+#define WASI_ESUCCESS 0
+#define WASI_EBADF    8
+#define WASI_EFAULT   21
+#define WASI_EINVAL   28
+#define WASI_ENOSYS   52
+#define WASI_ESPIPE   70
+
+typedef struct {
+    const uint8_t *ptr;
+    uint32_t len;
+} WasiSlice;
+
+static WasiSlice g_wasi_env[5];
+static int g_wasi_env_init = 0;
+
+static uint8_t *wasi_make_kv(const char *k, uint32_t klen, const uint8_t *v, uint32_t vlen, uint32_t *out_len) {
+    uint32_t total = klen + 1 + vlen + 1;
+    uint8_t *buf = (uint8_t *)halloc(total);
+    for (uint32_t i = 0; i < klen; i++) buf[i] = (uint8_t)k[i];
+    buf[klen] = '=';
+    for (uint32_t i = 0; i < vlen; i++) buf[klen + 1 + i] = v[i];
+    buf[klen + 1 + vlen] = 0;
+    *out_len = total;
+    return buf;
+}
+
+static void wasi_init_env(void) {
+    if (g_wasi_env_init) return;
+    g_wasi_env_init = 1;
+    g_wasi_env[0].ptr = wasi_make_kv("REQUEST_METHOD", 14, g_req_method, g_req_method_len, &g_wasi_env[0].len);
+    g_wasi_env[1].ptr = wasi_make_kv("HTTP_HOST", 9, g_req_host, g_req_host_len, &g_wasi_env[1].len);
+    g_wasi_env[2].ptr = wasi_make_kv("PATH_INFO", 9, g_req_path, g_req_path_len, &g_wasi_env[2].len);
+    g_wasi_env[3].ptr = wasi_make_kv("QUERY_STRING", 12, g_req_query, g_req_query_len, &g_wasi_env[3].len);
+    g_wasi_env[4].ptr = wasi_make_kv("PETARD_WASI", 11, (const uint8_t *)"1", 1, &g_wasi_env[4].len);
+}
 
 static void out_append(const uint8_t *s, uint32_t n) {
     if (n == 0) return;
@@ -237,7 +275,22 @@ enum {
     IMP_PETARD_R2_GET,
     IMP_PETARD_R2_PUT,
     IMP_PETARD_R2_DEL,
-    IMP_PETARD_SQL_QUERY
+    IMP_PETARD_SQL_QUERY,
+    IMP_WASI_FD_WRITE,
+    IMP_WASI_FD_READ,
+    IMP_WASI_CLOCK_TIME_GET,
+    IMP_WASI_CLOCK_RES_GET,
+    IMP_WASI_RANDOM_GET,
+    IMP_WASI_ENVIRON_SIZES_GET,
+    IMP_WASI_ENVIRON_GET,
+    IMP_WASI_ARGS_SIZES_GET,
+    IMP_WASI_ARGS_GET,
+    IMP_WASI_PROC_EXIT,
+    IMP_WASI_FD_FDSTAT_GET,
+    IMP_WASI_FD_PRESTAT_GET,
+    IMP_WASI_FD_CLOSE,
+    IMP_WASI_FD_SEEK,
+    IMP_WASI_SCHED_YIELD
 };
 
 static WType g_types[256];
@@ -598,6 +651,190 @@ static void exec_func(uint32_t fidx) {
                 uint64_t n = petard_host_call(PETARD_FN_SQL_QUERY, req, 4 + dlen + qlen, g_mem + rptr, rcap).r0;
                 push(n == ~0ULL ? -1 : (int64_t)n);
             }
+        } else if (kind == IMP_WASI_FD_WRITE) {
+            uint32_t nwritten_ptr = (uint32_t)pop();
+            uint32_t iovs_len = (uint32_t)pop();
+            uint32_t iovs = (uint32_t)pop();
+            uint32_t fd = (uint32_t)pop();
+            if (fd != 1 && fd != 2) {
+                push(WASI_EBADF);
+            } else if (nwritten_ptr > g_mem_size || 4u > g_mem_size - nwritten_ptr ||
+                       (uint64_t)iovs + (uint64_t)iovs_len * 8ULL > (uint64_t)g_mem_size) {
+                push(WASI_EFAULT);
+            } else {
+                uint32_t total = 0;
+                int fault = 0;
+                for (uint32_t i = 0; i < iovs_len; i++) {
+                    uint32_t bptr = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL);
+                    uint32_t blen = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL + 4ULL);
+                    if (bptr > g_mem_size || blen > g_mem_size - bptr) { fault = 1; break; }
+                    if (blen > 0) {
+                        if (fd == 1) out_append(g_mem + bptr, blen);
+                        else petard_log(g_mem + bptr, blen);
+                        total += blen;
+                    }
+                }
+                if (fault) push(WASI_EFAULT);
+                else { store_u32(nwritten_ptr, total); push(WASI_ESUCCESS); }
+            }
+        } else if (kind == IMP_WASI_FD_READ) {
+            uint32_t nread_ptr = (uint32_t)pop();
+            uint32_t iovs_len = (uint32_t)pop();
+            uint32_t iovs = (uint32_t)pop();
+            uint32_t fd = (uint32_t)pop();
+            if (fd != 0) {
+                push(WASI_EBADF);
+            } else if (nread_ptr > g_mem_size || 4u > g_mem_size - nread_ptr ||
+                       (uint64_t)iovs + (uint64_t)iovs_len * 8ULL > (uint64_t)g_mem_size) {
+                push(WASI_EFAULT);
+            } else {
+                uint32_t total = 0;
+                int fault = 0;
+                for (uint32_t i = 0; i < iovs_len; i++) {
+                    uint32_t bptr = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL);
+                    uint32_t blen = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL + 4ULL);
+                    if (bptr > g_mem_size || blen > g_mem_size - bptr) { fault = 1; break; }
+                    uint32_t avail = (g_req_body_len > g_stdin_pos) ? (g_req_body_len - g_stdin_pos) : 0;
+                    uint32_t n = (blen < avail) ? blen : avail;
+                    for (uint32_t k = 0; k < n; k++) g_mem[bptr + k] = g_req_body[g_stdin_pos + k];
+                    g_stdin_pos += n;
+                    total += n;
+                    if (n < blen) break;
+                }
+                if (fault) push(WASI_EFAULT);
+                else { store_u32(nread_ptr, total); push(WASI_ESUCCESS); }
+            }
+        } else if (kind == IMP_WASI_CLOCK_TIME_GET) {
+            uint32_t time_ptr = (uint32_t)pop();
+            (void)pop(); /* precision (i64) */
+            (void)pop(); /* clock_id (i32) */
+            if (time_ptr > g_mem_size || 8u > g_mem_size - time_ptr) {
+                push(WASI_EFAULT);
+            } else {
+                uint64_t ts = 0;
+                petard_host_call(PETARD_FN_CLOCK_NS, 0, 0, &ts, 8);
+                store_u64(time_ptr, ts);
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_CLOCK_RES_GET) {
+            uint32_t res_ptr = (uint32_t)pop();
+            (void)pop(); /* clock_id */
+            if (res_ptr > g_mem_size || 8u > g_mem_size - res_ptr) {
+                push(WASI_EFAULT);
+            } else {
+                store_u64(res_ptr, 1000ULL);
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_RANDOM_GET) {
+            uint32_t blen = (uint32_t)pop();
+            uint32_t bptr = (uint32_t)pop();
+            if (bptr > g_mem_size || blen > g_mem_size - bptr) {
+                push(WASI_EFAULT);
+            } else {
+                uint32_t off = 0;
+                while (off < blen) {
+                    uint32_t chunk = blen - off;
+                    if (chunk > 4096u) chunk = 4096u;
+                    petard_host_call(PETARD_FN_RANDOM_BYTES, 0, 0, g_mem + bptr + off, chunk);
+                    off += chunk;
+                }
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_ENVIRON_SIZES_GET) {
+            uint32_t bsz_ptr = (uint32_t)pop();
+            uint32_t cnt_ptr = (uint32_t)pop();
+            if (cnt_ptr > g_mem_size || 4u > g_mem_size - cnt_ptr ||
+                bsz_ptr > g_mem_size || 4u > g_mem_size - bsz_ptr) {
+                push(WASI_EFAULT);
+            } else {
+                wasi_init_env();
+                uint32_t tot = 0;
+                for (uint32_t i = 0; i < 5u; i++) tot += g_wasi_env[i].len;
+                store_u32(cnt_ptr, 5u);
+                store_u32(bsz_ptr, tot);
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_ENVIRON_GET) {
+            uint32_t buf_ptr = (uint32_t)pop();
+            uint32_t arr_ptr = (uint32_t)pop();
+            wasi_init_env();
+            uint32_t tot = 0;
+            for (uint32_t i = 0; i < 5u; i++) tot += g_wasi_env[i].len;
+            if (arr_ptr > g_mem_size || 20u > g_mem_size - arr_ptr ||
+                buf_ptr > g_mem_size || tot > g_mem_size - buf_ptr) {
+                push(WASI_EFAULT);
+            } else {
+                uint32_t cur = buf_ptr;
+                for (uint32_t i = 0; i < 5u; i++) {
+                    store_u32(arr_ptr + i * 4u, cur);
+                    for (uint32_t k = 0; k < g_wasi_env[i].len; k++) g_mem[cur + k] = g_wasi_env[i].ptr[k];
+                    cur += g_wasi_env[i].len;
+                }
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_ARGS_SIZES_GET) {
+            uint32_t bsz_ptr = (uint32_t)pop();
+            uint32_t argc_ptr = (uint32_t)pop();
+            if (argc_ptr > g_mem_size || 4u > g_mem_size - argc_ptr ||
+                bsz_ptr > g_mem_size || 4u > g_mem_size - bsz_ptr) {
+                push(WASI_EFAULT);
+            } else {
+                uint32_t argc = (g_req_path_len > 0) ? 2u : 1u;
+                uint32_t tot = 7u + ((g_req_path_len > 0) ? (g_req_path_len + 1u) : 0u);
+                store_u32(argc_ptr, argc);
+                store_u32(bsz_ptr, tot);
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_ARGS_GET) {
+            uint32_t buf_ptr = (uint32_t)pop();
+            uint32_t arr_ptr = (uint32_t)pop();
+            uint32_t argc = (g_req_path_len > 0) ? 2u : 1u;
+            uint32_t tot = 7u + ((g_req_path_len > 0) ? (g_req_path_len + 1u) : 0u);
+            if (arr_ptr > g_mem_size || argc * 4u > g_mem_size - arr_ptr ||
+                buf_ptr > g_mem_size || tot > g_mem_size - buf_ptr) {
+                push(WASI_EFAULT);
+            } else {
+                const char *a0 = "worker";
+                store_u32(arr_ptr, buf_ptr);
+                for (uint32_t k = 0; k < 7u; k++) g_mem[buf_ptr + k] = (uint8_t)a0[k];
+                if (argc == 2u) {
+                    uint32_t p1 = buf_ptr + 7u;
+                    store_u32(arr_ptr + 4u, p1);
+                    for (uint32_t k = 0; k < g_req_path_len; k++) g_mem[p1 + k] = g_req_path[k];
+                    g_mem[p1 + g_req_path_len] = 0;
+                }
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_PROC_EXIT) {
+            uint32_t code = (uint32_t)pop();
+            flush_output();
+            petard_exit((uint64_t)code);
+        } else if (kind == IMP_WASI_FD_FDSTAT_GET) {
+            uint32_t stat_ptr = (uint32_t)pop();
+            uint32_t fd = (uint32_t)pop();
+            if (fd > 2u) {
+                push(WASI_EBADF);
+            } else if (stat_ptr > g_mem_size || 24u > g_mem_size - stat_ptr) {
+                push(WASI_EFAULT);
+            } else {
+                for (uint32_t i = 0; i < 24u; i++) g_mem[stat_ptr + i] = 0;
+                g_mem[stat_ptr] = 2u; /* FILETYPE_CHARACTER_DEVICE */
+                uint64_t rights = (fd == 0u) ? 2ULL : 64ULL; /* FD_READ or FD_WRITE */
+                store_u64(stat_ptr + 8u, rights);
+                store_u64(stat_ptr + 16u, rights);
+                push(WASI_ESUCCESS);
+            }
+        } else if (kind == IMP_WASI_FD_PRESTAT_GET) {
+            (void)pop(); (void)pop();
+            push(WASI_EBADF);
+        } else if (kind == IMP_WASI_FD_CLOSE) {
+            (void)pop();
+            push(WASI_ESUCCESS);
+        } else if (kind == IMP_WASI_FD_SEEK) {
+            (void)pop(); (void)pop(); (void)pop(); (void)pop();
+            push(WASI_ESPIPE);
+        } else if (kind == IMP_WASI_SCHED_YIELD) {
+            push(WASI_ESUCCESS);
         } else {
             for (uint32_t p = 0; p < wt->nparams; p++) (void)pop();
             for (uint32_t r = 0; r < wt->nresults; r++) push(0);
@@ -765,10 +1002,8 @@ static void exec_func(uint32_t fidx) {
                 uint32_t delta = (uint32_t)pop();
                 if (g_mem_pages + delta <= g_mem_max_pages) {
                     uint32_t old = g_mem_pages;
-                    uint32_t old_sz = g_mem_size;
                     g_mem_pages += delta;
                     g_mem_size = g_mem_pages * 65536u;
-                    for (uint32_t i = old_sz; i < g_mem_size; i++) g_mem[i] = 0;
                     push((int64_t)old);
                 } else {
                     push(-1);
@@ -1237,14 +1472,31 @@ void petard_entry(const petard_boot_info_t *boot) {
         } else if (sec_id == 2) { /* Import */
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             for (uint32_t i = 0; i < cnt && g_nimports < 64; i++) {
-                uint32_t ml = (uint32_t)read_u32_leb(mod, sec_end, &pos); pos += ml;
+                uint32_t ml = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                const uint8_t *mp = mod + pos; pos += ml;
                 uint32_t nl = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                 const uint8_t *np = mod + pos; pos += nl;
                 uint8_t kind = mod[pos++];
                 if (kind == 0) {
                     uint32_t ti = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                     int imp = IMP_NONE;
-                    if (name_eq(np, nl, "print_i32")) imp = IMP_PRINT_I32;
+                    if (name_eq(mp, ml, "wasi_snapshot_preview1") || name_eq(mp, ml, "wasi_unstable")) {
+                        if (name_eq(np, nl, "fd_write")) imp = IMP_WASI_FD_WRITE;
+                        else if (name_eq(np, nl, "fd_read")) imp = IMP_WASI_FD_READ;
+                        else if (name_eq(np, nl, "clock_time_get")) imp = IMP_WASI_CLOCK_TIME_GET;
+                        else if (name_eq(np, nl, "clock_res_get")) imp = IMP_WASI_CLOCK_RES_GET;
+                        else if (name_eq(np, nl, "random_get")) imp = IMP_WASI_RANDOM_GET;
+                        else if (name_eq(np, nl, "environ_sizes_get")) imp = IMP_WASI_ENVIRON_SIZES_GET;
+                        else if (name_eq(np, nl, "environ_get")) imp = IMP_WASI_ENVIRON_GET;
+                        else if (name_eq(np, nl, "args_sizes_get")) imp = IMP_WASI_ARGS_SIZES_GET;
+                        else if (name_eq(np, nl, "args_get")) imp = IMP_WASI_ARGS_GET;
+                        else if (name_eq(np, nl, "proc_exit")) imp = IMP_WASI_PROC_EXIT;
+                        else if (name_eq(np, nl, "fd_fdstat_get")) imp = IMP_WASI_FD_FDSTAT_GET;
+                        else if (name_eq(np, nl, "fd_prestat_get")) imp = IMP_WASI_FD_PRESTAT_GET;
+                        else if (name_eq(np, nl, "fd_close")) imp = IMP_WASI_FD_CLOSE;
+                        else if (name_eq(np, nl, "fd_seek")) imp = IMP_WASI_FD_SEEK;
+                        else if (name_eq(np, nl, "sched_yield")) imp = IMP_WASI_SCHED_YIELD;
+                    } else if (name_eq(np, nl, "print_i32")) imp = IMP_PRINT_I32;
                     else if (name_eq(np, nl, "print_i64")) imp = IMP_PRINT_I64;
                     else if (name_eq(np, nl, "write_mem")) imp = IMP_WRITE_MEM;
                     else if (name_eq(np, nl, "petard_write_out")) imp = IMP_PETARD_WRITE_OUT;

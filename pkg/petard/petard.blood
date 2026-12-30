@@ -243,6 +243,11 @@ pub fn Sandbox.restore(sb: Sandbox, snap: snapshot.VmSnapshot) needs { hv.Sys } 
     }
 }
 
+/// Returns incremental dirty-page snapshot restore counters for this sandbox's hardware VM.
+pub fn Sandbox.dirty_stats(sb: Sandbox) -> hv.DirtyStats needs { hv.Sys } {
+    sb.vm.dirty_stats()
+}
+
 priv fn u64_to_le_bytes(v: u64) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(8u64)
     for i in 0u64..8u64 {

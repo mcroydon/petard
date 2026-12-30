@@ -641,10 +641,10 @@ priv fn cmd_bench(args: [str]) -> i32 needs {
         let warm_t0 = std.sys.Clock.now()
         for _ in 0u64..warm_iters {
             let t0 = std.sys.Clock.now()
-            let ok_run = try {
+            let (ok_run, err_lbl) = try {
                 sb.restore(snap)?
                 let res = sb.run(input_bytes)?
-                res.status.is_ok()
+                (res.status.is_ok(), res.status.label())
             } catch {
                 petard.SandboxError { detail } => {
                     petard.Sandbox.close(move sb)
@@ -655,12 +655,13 @@ priv fn cmd_bench(args: [str]) -> i32 needs {
             let dt = std.sys.Clock.now() - t0
             if !ok_run {
                 petard.Sandbox.close(move sb)
-                eprintln("ERROR: guest returned non-zero during warm bench")
+                eprintln("ERROR: guest returned non-zero during warm bench: ${err_lbl}")
                 return 1i32
             }
             warm_samples.push(dt)
         }
         let warm_total = std.sys.Clock.now() - warm_t0
+        let ds = sb.dirty_stats()
         petard.Sandbox.close(move sb)
 
         sort_u64(mut warm_samples)
@@ -670,6 +671,7 @@ priv fn cmd_bench(args: [str]) -> i32 needs {
         let rate = if warm_total > 0u64 { (warm_iters * 1_000_000_000u64) / warm_total } else { 0u64 }
         println("  WARM SNAPSHOT (${warm_iters}x restore+run, mapped=${mapped_kb}KB, writable_snap=${snap_kb}KB):")
         println("    min=${fmt_us(warm_samples[0u64])}  p50=${fmt_us(p50)}  p95=${fmt_us(p95)}  p99=${fmt_us(p99)}  max=${fmt_us(warm_samples[warm_iters - 1u64])}  (${rate} runs/sec)")
+        println("    dirty_pages: last=${ds.last_dirty_pages}/${ds.total_pages} incremental=${ds.incremental_restores}/${ds.total_restores} saved=${ds.total_bytes_saved / 1024u64}KB")
     }
 
     0i32

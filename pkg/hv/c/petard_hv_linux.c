@@ -34,6 +34,10 @@ typedef struct {
     uint32_t perms;
     uint32_t slot;
     uint8_t *host_ptr;
+    uint64_t num_pages;
+    uint64_t bitmap_words;
+    uint64_t *kvm_dirty_bitmap;
+    uint64_t *host_dirty_bitmap;
 } petard_region_t;
 
 #if defined(__x86_64__)
@@ -58,6 +62,9 @@ typedef struct {
     size_t run_mmap_size;
     uint32_t num_regions;
     petard_region_t regions[PETARD_HV_MAX_REGIONS];
+    uint64_t page_size;
+    int dirty_tracking_armed;
+    petard_dirty_stats_t dirty_stats;
 #if defined(__x86_64__)
     uint8_t *pt_host;
     uint64_t pt_gpa;
@@ -229,6 +236,7 @@ uint64_t petard_hv_create(int32_t *out_err) {
     vm->vcpu_fd = vcpu_fd;
     vm->run = run;
     vm->run_mmap_size = (size_t)mmap_sz;
+    vm->page_size = petard_hv_page_size();
 
 #if defined(__aarch64__)
     struct kvm_vcpu_init init;
@@ -360,6 +368,8 @@ void petard_hv_destroy(uint64_t handle) {
         if (vm->regions[i].host_ptr && vm->regions[i].host_ptr != MAP_FAILED) {
             munmap(vm->regions[i].host_ptr, vm->regions[i].size);
         }
+        free(vm->regions[i].kvm_dirty_bitmap);
+        free(vm->regions[i].host_dirty_bitmap);
     }
 #if defined(__x86_64__)
     if (vm->trap_host && vm->trap_host != MAP_FAILED) {
@@ -399,7 +409,7 @@ int32_t petard_hv_map_region(uint64_t handle, uint64_t gpa, uint64_t size, uint3
     uint32_t slot = vm->num_regions;
     struct kvm_userspace_memory_region reg = {
         .slot = slot,
-        .flags = (perms & PETARD_MEM_WRITE) ? 0u : KVM_MEM_READONLY,
+        .flags = (perms & PETARD_MEM_WRITE) ? KVM_MEM_LOG_DIRTY_PAGES : KVM_MEM_READONLY,
         .guest_phys_addr = gpa,
         .memory_size = size,
         .userspace_addr = (uint64_t)(uintptr_t)ptr,
@@ -430,16 +440,25 @@ int32_t petard_hv_map_region(uint64_t handle, uint64_t gpa, uint64_t size, uint3
     r->perms = perms;
     r->slot = slot;
     r->host_ptr = (uint8_t *)ptr;
+    r->num_pages = size / ps;
+    r->bitmap_words = (r->num_pages + 63ULL) / 64ULL;
+    if (perms & PETARD_MEM_WRITE) {
+        r->kvm_dirty_bitmap = (uint64_t *)calloc(r->bitmap_words, sizeof(uint64_t));
+        r->host_dirty_bitmap = (uint64_t *)calloc(r->bitmap_words, sizeof(uint64_t));
+    } else {
+        r->kvm_dirty_bitmap = NULL;
+        r->host_dirty_bitmap = NULL;
+    }
     return 0;
 }
 
-static uint8_t *resolve_gpa_range(petard_vm_t *vm, uint64_t gpa, size_t len) {
+static petard_region_t *find_region_for_range(petard_vm_t *vm, uint64_t gpa, size_t len) {
     if (gpa + len < gpa) return NULL;
     for (uint32_t i = 0; i < vm->num_regions; i++) {
         uint64_t base = vm->regions[i].gpa;
         uint64_t end = base + vm->regions[i].size;
         if (gpa >= base && (gpa + len) <= end) {
-            return vm->regions[i].host_ptr + (gpa - base);
+            return &vm->regions[i];
         }
     }
     return NULL;
@@ -450,9 +469,18 @@ int32_t petard_hv_mem_write(uint64_t handle, uint64_t gpa, const uint8_t *src, s
     if (len == 0) return 0;
     if (!src) return -EINVAL;
     petard_vm_t *vm = (petard_vm_t *)(uintptr_t)handle;
-    uint8_t *dst = resolve_gpa_range(vm, gpa, len);
-    if (!dst) return -EFAULT;
-    memcpy(dst, src, len);
+    petard_region_t *reg = find_region_for_range(vm, gpa, len);
+    if (!reg) return -EFAULT;
+    memcpy(reg->host_ptr + (gpa - reg->gpa), src, len);
+    if (vm->dirty_tracking_armed && (reg->perms & PETARD_MEM_WRITE) && reg->host_dirty_bitmap) {
+        uint64_t ps = vm->page_size;
+        uint64_t first = (gpa - reg->gpa) / ps;
+        uint64_t last = (gpa + len - 1ULL - reg->gpa) / ps;
+        if (last >= reg->num_pages) last = reg->num_pages - 1ULL;
+        for (uint64_t p = first; p <= last; p++) {
+            reg->host_dirty_bitmap[p >> 6] |= (1ULL << (p & 63ULL));
+        }
+    }
     return 0;
 }
 
@@ -461,9 +489,9 @@ int32_t petard_hv_mem_read(uint64_t handle, uint64_t gpa, uint8_t *dst, size_t l
     if (len == 0) return 0;
     if (!dst) return -EINVAL;
     petard_vm_t *vm = (petard_vm_t *)(uintptr_t)handle;
-    uint8_t *src = resolve_gpa_range(vm, gpa, len);
-    if (!src) return -EFAULT;
-    memcpy(dst, src, len);
+    petard_region_t *reg = find_region_for_range(vm, gpa, len);
+    if (!reg) return -EFAULT;
+    memcpy(dst, reg->host_ptr + (gpa - reg->gpa), len);
     return 0;
 }
 
@@ -772,12 +800,30 @@ int32_t petard_hv_snapshot_ram_save(uint64_t handle, uint8_t *dst, size_t cap) {
     uint64_t need = petard_hv_snapshot_ram_size(handle);
     if (cap < need) return -ENOSPC;
     size_t off = 0;
+    uint64_t total_pages = 0;
+    int all_ok = 1;
     for (uint32_t i = 0; i < vm->num_regions; i++) {
-        if (vm->regions[i].perms & PETARD_MEM_WRITE) {
-            memcpy(dst + off, vm->regions[i].host_ptr, vm->regions[i].size);
-            off += vm->regions[i].size;
+        petard_region_t *reg = &vm->regions[i];
+        if (reg->perms & PETARD_MEM_WRITE) {
+            memcpy(dst + off, reg->host_ptr, reg->size);
+            off += reg->size;
+            total_pages += reg->num_pages;
+            if (reg->kvm_dirty_bitmap && reg->host_dirty_bitmap) {
+                memset(reg->host_dirty_bitmap, 0, reg->bitmap_words * sizeof(uint64_t));
+                struct kvm_dirty_log dlog;
+                memset(&dlog, 0, sizeof(dlog));
+                dlog.slot = reg->slot;
+                dlog.dirty_bitmap = reg->kvm_dirty_bitmap;
+                if (ioctl(vm->vm_fd, KVM_GET_DIRTY_LOG, &dlog) < 0) {
+                    all_ok = 0;
+                }
+            } else {
+                all_ok = 0;
+            }
         }
     }
+    vm->dirty_stats.total_pages = total_pages;
+    vm->dirty_tracking_armed = (all_ok && total_pages > 0) ? 1 : 0;
     return 0;
 }
 
@@ -786,6 +832,50 @@ int32_t petard_hv_snapshot_ram_restore(uint64_t handle, const uint8_t *src, size
     petard_vm_t *vm = (petard_vm_t *)(uintptr_t)handle;
     uint64_t need = petard_hv_snapshot_ram_size(handle);
     if (len < need) return -EINVAL;
+    vm->dirty_stats.total_restores++;
+
+    if (vm->dirty_tracking_armed) {
+        size_t off = 0;
+        uint64_t ps = vm->page_size;
+        uint64_t dirty_pages = 0;
+        for (uint32_t i = 0; i < vm->num_regions; i++) {
+            petard_region_t *reg = &vm->regions[i];
+            if (!(reg->perms & PETARD_MEM_WRITE)) continue;
+            struct kvm_dirty_log dlog;
+            memset(&dlog, 0, sizeof(dlog));
+            dlog.slot = reg->slot;
+            dlog.dirty_bitmap = reg->kvm_dirty_bitmap;
+            if (ioctl(vm->vm_fd, KVM_GET_DIRTY_LOG, &dlog) < 0) {
+                memcpy(reg->host_ptr, src + off, reg->size);
+                memset(reg->host_dirty_bitmap, 0, reg->bitmap_words * sizeof(uint64_t));
+                dirty_pages += reg->num_pages;
+            } else {
+                for (uint64_t w = 0; w < reg->bitmap_words; w++) {
+                    uint64_t bits = reg->kvm_dirty_bitmap[w] | reg->host_dirty_bitmap[w];
+                    reg->host_dirty_bitmap[w] = 0;
+                    while (bits) {
+                        uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                        bits &= (bits - 1ULL);
+                        uint64_t pidx = (w << 6) + b;
+                        if (pidx < reg->num_pages) {
+                            uint64_t po = pidx * ps;
+                            memcpy(reg->host_ptr + po, src + off + po, ps);
+                            dirty_pages++;
+                        }
+                    }
+                }
+            }
+            off += reg->size;
+        }
+        vm->dirty_stats.incremental_restores++;
+        vm->dirty_stats.last_dirty_pages = dirty_pages;
+        vm->dirty_stats.total_dirty_pages_restored += dirty_pages;
+        if (vm->dirty_stats.total_pages > dirty_pages) {
+            vm->dirty_stats.total_bytes_saved += (vm->dirty_stats.total_pages - dirty_pages) * ps;
+        }
+        return 0;
+    }
+
     size_t off = 0;
     for (uint32_t i = 0; i < vm->num_regions; i++) {
         if (vm->regions[i].perms & PETARD_MEM_WRITE) {
@@ -793,6 +883,13 @@ int32_t petard_hv_snapshot_ram_restore(uint64_t handle, const uint8_t *src, size
             off += vm->regions[i].size;
         }
     }
+    return 0;
+}
+
+int32_t petard_hv_dirty_stats(uint64_t handle, petard_dirty_stats_t *out_stats) {
+    if (!handle || !out_stats) return -EINVAL;
+    petard_vm_t *vm = (petard_vm_t *)(uintptr_t)handle;
+    *out_stats = vm->dirty_stats;
     return 0;
 }
 

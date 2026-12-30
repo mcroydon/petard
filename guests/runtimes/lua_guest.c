@@ -23,12 +23,11 @@ static uint64_t g_heap_cap = 0;
 
 static void *halloc(uint64_t n) {
     n = (n + 15ULL) & ~15ULL;
-    if (g_heap_pos + n > g_heap_cap) {
+    if (n > g_heap_cap || g_heap_pos > g_heap_cap - n) {
         petard_abort(1, "lua: out of guest heap", 22);
     }
     void *p = g_heap + g_heap_pos;
     g_heap_pos += n;
-    for (uint64_t i = 0; i < n; i++) ((uint8_t *)p)[i] = 0;
     return p;
 }
 
@@ -75,11 +74,11 @@ static uint32_t i64_to_str(int64_t v, char *buf) {
 enum {
     TK_EOF = 0, TK_NUM, TK_STR, TK_IDENT,
     TK_LOCAL, TK_IF, TK_THEN, TK_ELSEIF, TK_ELSE, TK_END,
-    TK_WHILE, TK_DO, TK_FOR, TK_FUNCTION, TK_RETURN,
+    TK_WHILE, TK_DO, TK_FOR, TK_FUNCTION, TK_RETURN, TK_BREAK,
     TK_TRUE, TK_FALSE, TK_NIL, TK_AND, TK_OR, TK_NOT,
     TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH, TK_PERCENT, TK_HASH,
-    TK_CONCAT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_ASSIGN,
-    TK_LPAREN, TK_RPAREN, TK_COMMA, TK_SEMI
+    TK_CONCAT, TK_DOT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_ASSIGN,
+    TK_LPAREN, TK_RPAREN, TK_LBRACE, TK_RBRACE, TK_LBRACKET, TK_RBRACKET, TK_COMMA, TK_SEMI
 };
 
 typedef struct {
@@ -135,6 +134,7 @@ static void lex_all(const char *src, uint32_t len) {
                 if (src[i] == '\\' && i + 1 < len) {
                     i++;
                     if (src[i] == 'n') buf[n++] = '\n';
+                    else if (src[i] == 'r') buf[n++] = '\r';
                     else if (src[i] == 't') buf[n++] = '\t';
                     else buf[n++] = src[i];
                     i++;
@@ -163,6 +163,7 @@ static void lex_all(const char *src, uint32_t len) {
             else if (s_eq(t->text, t->len, "for")) t->kind = TK_FOR;
             else if (s_eq(t->text, t->len, "function")) t->kind = TK_FUNCTION;
             else if (s_eq(t->text, t->len, "return")) t->kind = TK_RETURN;
+            else if (s_eq(t->text, t->len, "break")) t->kind = TK_BREAK;
             else if (s_eq(t->text, t->len, "true")) t->kind = TK_TRUE;
             else if (s_eq(t->text, t->len, "false")) t->kind = TK_FALSE;
             else if (s_eq(t->text, t->len, "nil")) t->kind = TK_NIL;
@@ -181,9 +182,14 @@ static void lex_all(const char *src, uint32_t len) {
         else if (c == '#') t->kind = TK_HASH;
         else if (c == '(') t->kind = TK_LPAREN;
         else if (c == ')') t->kind = TK_RPAREN;
+        else if (c == '{') t->kind = TK_LBRACE;
+        else if (c == '}') t->kind = TK_RBRACE;
+        else if (c == '[') t->kind = TK_LBRACKET;
+        else if (c == ']') t->kind = TK_RBRACKET;
         else if (c == ',') t->kind = TK_COMMA;
         else if (c == ';') t->kind = TK_SEMI;
         else if (c == '.' && i < len && src[i] == '.') { i++; t->kind = TK_CONCAT; t->len = 2; }
+        else if (c == '.') t->kind = TK_DOT;
         else if (c == '=' && i < len && src[i] == '=') { i++; t->kind = TK_EQ; t->len = 2; }
         else if (c == '=') t->kind = TK_ASSIGN;
         else if (c == '~' && i < len && src[i] == '=') { i++; t->kind = TK_NE; t->len = 2; }
@@ -203,19 +209,91 @@ static void expect(int k) {
     if (!match(k)) petard_abort(3, "lua: syntax error", 17);
 }
 
-/* --- Runtime values & environments --- */
-enum { VAL_NIL = 0, VAL_NUM, VAL_BOOL, VAL_STR };
+/* --- Runtime values, tables & environments --- */
+enum { VAL_NIL = 0, VAL_NUM, VAL_BOOL, VAL_STR, VAL_TABLE };
+typedef struct LuaTable LuaTable;
 typedef struct {
     int type;
     int64_t num;
     const char *str;
     uint32_t slen;
+    LuaTable *tbl;
 } Val;
 
-static Val v_nil(void) { Val v = { VAL_NIL, 0, 0, 0 }; return v; }
-static Val v_num(int64_t n) { Val v = { VAL_NUM, n, 0, 0 }; return v; }
-static Val v_bool(int b) { Val v = { VAL_BOOL, b ? 1 : 0, 0, 0 }; return v; }
-static Val v_str(const char *s, uint32_t l) { Val v = { VAL_STR, 0, s, l }; return v; }
+typedef struct {
+    Val key;
+    Val val;
+} TableEntry;
+
+struct LuaTable {
+    TableEntry *entries;
+    uint32_t len;
+    uint32_t cap;
+};
+
+static Val v_nil(void) { Val v = { VAL_NIL, 0, 0, 0, 0 }; return v; }
+static Val v_num(int64_t n) { Val v = { VAL_NUM, n, 0, 0, 0 }; return v; }
+static Val v_bool(int b) { Val v = { VAL_BOOL, b ? 1 : 0, 0, 0, 0 }; return v; }
+static Val v_str(const char *s, uint32_t l) { Val v = { VAL_STR, 0, s, l, 0 }; return v; }
+static Val v_table(LuaTable *t) { Val v = { VAL_TABLE, 0, 0, 0, t }; return v; }
+
+static LuaTable *tbl_new(uint32_t init_cap) {
+    if (init_cap < 8u) init_cap = 8u;
+    LuaTable *t = (LuaTable *)halloc(sizeof(LuaTable));
+    t->entries = (TableEntry *)halloc(sizeof(TableEntry) * init_cap);
+    t->len = 0;
+    t->cap = init_cap;
+    return t;
+}
+
+static int val_key_eq(Val a, Val b) {
+    if (a.type != b.type) return 0;
+    if (a.type == VAL_STR) return s_eq2(a.str, a.slen, b.str, b.slen);
+    if (a.type == VAL_TABLE) return a.tbl == b.tbl;
+    return a.num == b.num;
+}
+
+static Val tbl_get(LuaTable *t, Val key) {
+    if (!t || key.type == VAL_NIL) return v_nil();
+    for (uint32_t i = 0; i < t->len; i++) {
+        if (val_key_eq(t->entries[i].key, key)) return t->entries[i].val;
+    }
+    return v_nil();
+}
+
+static void tbl_set(LuaTable *t, Val key, Val val) {
+    if (!t || key.type == VAL_NIL) return;
+    for (uint32_t i = 0; i < t->len; i++) {
+        if (val_key_eq(t->entries[i].key, key)) {
+            if (val.type == VAL_NIL) {
+                for (uint32_t j = i + 1; j < t->len; j++) t->entries[j - 1] = t->entries[j];
+                t->len--;
+            } else {
+                t->entries[i].val = val;
+            }
+            return;
+        }
+    }
+    if (val.type == VAL_NIL) return;
+    if (t->len >= t->cap) {
+        uint32_t ncap = t->cap * 2u;
+        if (ncap > 2048u) petard_abort(4, "lua: table overflow", 19);
+        TableEntry *ne = (TableEntry *)halloc(sizeof(TableEntry) * ncap);
+        for (uint32_t i = 0; i < t->len; i++) ne[i] = t->entries[i];
+        t->entries = ne;
+        t->cap = ncap;
+    }
+    t->entries[t->len].key = key;
+    t->entries[t->len].val = val;
+    t->len++;
+}
+
+static uint32_t tbl_seq_len(LuaTable *t) {
+    if (!t) return 0;
+    uint32_t n = 0;
+    while (tbl_get(t, v_num((int64_t)(n + 1u))).type != VAL_NIL) n++;
+    return n;
+}
 
 static int is_truthy(Val v) {
     if (v.type == VAL_NIL) return 0;
@@ -227,6 +305,7 @@ static Val to_str_val(Val v) {
     if (v.type == VAL_STR) return v;
     if (v.type == VAL_NIL) return v_str("nil", 3);
     if (v.type == VAL_BOOL) return v.num ? v_str("true", 4) : v_str("false", 5);
+    if (v.type == VAL_TABLE) return v_str("table", 5);
     char *b = (char *)halloc(32);
     uint32_t l = i64_to_str(v.num, b);
     return v_str(b, l);
@@ -254,7 +333,192 @@ static Func g_funcs[64];
 static uint32_t g_nfuncs = 0;
 static int g_depth = 0;
 static int g_returning = 0;
+static int g_breaking = 0;
 static Val g_ret_val;
+static uint64_t g_prng_state = 0x9E3779B97F4A7C15ULL;
+
+static uint64_t prng_next(void) {
+    uint64_t x = g_prng_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    g_prng_state = x;
+    return x;
+}
+
+/* --- Native JSON encoder / decoder for Lua tables & values --- */
+typedef struct {
+    char *buf;
+    uint32_t len;
+    uint32_t cap;
+} JBuf;
+
+static void jb_append(JBuf *jb, const char *s, uint32_t n) {
+    if (jb->len + n > jb->cap) return;
+    for (uint32_t i = 0; i < n; i++) jb->buf[jb->len++] = s[i];
+}
+static void jb_ch(JBuf *jb, char c) {
+    if (jb->len < jb->cap) jb->buf[jb->len++] = c;
+}
+static void jb_str_escaped(JBuf *jb, const char *s, uint32_t n) {
+    jb_ch(jb, '"');
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { jb_ch(jb, '\\'); jb_ch(jb, (char)c); }
+        else if (c == '\n') { jb_ch(jb, '\\'); jb_ch(jb, 'n'); }
+        else if (c == '\r') { jb_ch(jb, '\\'); jb_ch(jb, 'r'); }
+        else if (c == '\t') { jb_ch(jb, '\\'); jb_ch(jb, 't'); }
+        else if (c >= 32 && c < 127) { jb_ch(jb, (char)c); }
+    }
+    jb_ch(jb, '"');
+}
+
+static void json_encode_rec(JBuf *jb, Val v, int depth) {
+    if (depth > 16) { jb_append(jb, "null", 4); return; }
+    if (v.type == VAL_NIL) { jb_append(jb, "null", 4); return; }
+    if (v.type == VAL_BOOL) {
+        if (v.num) jb_append(jb, "true", 4);
+        else jb_append(jb, "false", 5);
+        return;
+    }
+    if (v.type == VAL_NUM) {
+        char num[32];
+        uint32_t nl = i64_to_str(v.num, num);
+        jb_append(jb, num, nl);
+        return;
+    }
+    if (v.type == VAL_STR) {
+        jb_str_escaped(jb, v.str, v.slen);
+        return;
+    }
+    if (v.type == VAL_TABLE && v.tbl) {
+        LuaTable *t = v.tbl;
+        uint32_t seq = tbl_seq_len(t);
+        if (seq > 0 && seq == t->len) {
+            jb_ch(jb, '[');
+            for (uint32_t i = 1; i <= seq; i++) {
+                if (i > 1) jb_ch(jb, ',');
+                json_encode_rec(jb, tbl_get(t, v_num((int64_t)i)), depth + 1);
+            }
+            jb_ch(jb, ']');
+        } else {
+            jb_ch(jb, '{');
+            for (uint32_t i = 0; i < t->len; i++) {
+                if (i > 0) jb_ch(jb, ',');
+                Val ks = to_str_val(t->entries[i].key);
+                jb_str_escaped(jb, ks.str, ks.slen);
+                jb_ch(jb, ':');
+                json_encode_rec(jb, t->entries[i].val, depth + 1);
+            }
+            jb_ch(jb, '}');
+        }
+        return;
+    }
+    jb_append(jb, "null", 4);
+}
+
+typedef struct {
+    const char *s;
+    uint32_t len;
+    uint32_t pos;
+} JParser;
+
+static void jp_ws(JParser *jp) {
+    while (jp->pos < jp->len) {
+        char c = jp->s[jp->pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') jp->pos++;
+        else break;
+    }
+}
+
+static Val jp_parse_str(JParser *jp) {
+    if (jp->pos >= jp->len || jp->s[jp->pos] != '"') return v_nil();
+    jp->pos++;
+    uint32_t start = jp->pos;
+    uint32_t cap = (jp->len - start) + 1u;
+    if (cap > 8192u) cap = 8192u;
+    char *buf = (char *)halloc(cap);
+    uint32_t out = 0;
+    while (jp->pos < jp->len && jp->s[jp->pos] != '"') {
+        char c = jp->s[jp->pos++];
+        if (c == '\\' && jp->pos < jp->len) {
+            char e = jp->s[jp->pos++];
+            if (e == 'n') c = '\n';
+            else if (e == 'r') c = '\r';
+            else if (e == 't') c = '\t';
+            else c = e;
+        }
+        if (out + 1u < cap) buf[out++] = c;
+    }
+    if (jp->pos < jp->len && jp->s[jp->pos] == '"') jp->pos++;
+    return v_str(buf, out);
+}
+
+static Val jp_parse_val(JParser *jp, int depth) {
+    if (depth > 16) return v_nil();
+    jp_ws(jp);
+    if (jp->pos >= jp->len) return v_nil();
+    char c = jp->s[jp->pos];
+    if (c == '"') return jp_parse_str(jp);
+    if (c == '{') {
+        jp->pos++;
+        LuaTable *t = tbl_new(8);
+        jp_ws(jp);
+        if (jp->pos < jp->len && jp->s[jp->pos] == '}') { jp->pos++; return v_table(t); }
+        while (jp->pos < jp->len) {
+            jp_ws(jp);
+            Val k = jp_parse_str(jp);
+            jp_ws(jp);
+            if (jp->pos < jp->len && jp->s[jp->pos] == ':') jp->pos++;
+            Val v = jp_parse_val(jp, depth + 1);
+            tbl_set(t, k, v);
+            jp_ws(jp);
+            if (jp->pos < jp->len && jp->s[jp->pos] == ',') { jp->pos++; continue; }
+            if (jp->pos < jp->len && jp->s[jp->pos] == '}') { jp->pos++; break; }
+            break;
+        }
+        return v_table(t);
+    }
+    if (c == '[') {
+        jp->pos++;
+        LuaTable *t = tbl_new(8);
+        jp_ws(jp);
+        if (jp->pos < jp->len && jp->s[jp->pos] == ']') { jp->pos++; return v_table(t); }
+        int64_t idx = 1;
+        while (jp->pos < jp->len) {
+            Val v = jp_parse_val(jp, depth + 1);
+            tbl_set(t, v_num(idx++), v);
+            jp_ws(jp);
+            if (jp->pos < jp->len && jp->s[jp->pos] == ',') { jp->pos++; continue; }
+            if (jp->pos < jp->len && jp->s[jp->pos] == ']') { jp->pos++; break; }
+            break;
+        }
+        return v_table(t);
+    }
+    if (c == 't' && jp->pos + 4 <= jp->len && s_eq(jp->s + jp->pos, 4, "true")) { jp->pos += 4; return v_bool(1); }
+    if (c == 'f' && jp->pos + 5 <= jp->len && s_eq(jp->s + jp->pos, 5, "false")) { jp->pos += 5; return v_bool(0); }
+    if (c == 'n' && jp->pos + 4 <= jp->len && s_eq(jp->s + jp->pos, 4, "null")) { jp->pos += 4; return v_nil(); }
+    if (c == '-' || is_digit(c)) {
+        int neg = 0;
+        if (c == '-') { neg = 1; jp->pos++; }
+        int64_t acc = 0;
+        while (jp->pos < jp->len && is_digit(jp->s[jp->pos])) {
+            acc = acc * 10 + (jp->s[jp->pos++] - '0');
+        }
+        /* Skip optional fractional/exponent part for integer-mode compatibility */
+        if (jp->pos < jp->len && jp->s[jp->pos] == '.') {
+            jp->pos++;
+            while (jp->pos < jp->len && is_digit(jp->s[jp->pos])) jp->pos++;
+        }
+        if (jp->pos < jp->len && (jp->s[jp->pos] == 'e' || jp->s[jp->pos] == 'E')) {
+            jp->pos++;
+            if (jp->pos < jp->len && (jp->s[jp->pos] == '+' || jp->s[jp->pos] == '-')) jp->pos++;
+            while (jp->pos < jp->len && is_digit(jp->s[jp->pos])) jp->pos++;
+        }
+        return v_num(neg ? -acc : acc);
+    }
+    return v_nil();
+}
 
 /* Optional Workers HTTP request context populated when invoked via PTWKR01/PTWKR02 envelope */
 static const char *g_req_method = "GET";
@@ -592,6 +856,260 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
         if (n == ~0ULL) return v_nil();
         return v_str(buf, (uint32_t)n);
     }
+    if (s_eq(name, nlen, "type")) {
+        if (nargs == 0 || args[0].type == VAL_NIL) return v_str("nil", 3);
+        if (args[0].type == VAL_NUM) return v_str("number", 6);
+        if (args[0].type == VAL_BOOL) return v_str("boolean", 7);
+        if (args[0].type == VAL_STR) return v_str("string", 6);
+        if (args[0].type == VAL_TABLE) return v_str("table", 5);
+        return v_str("nil", 3);
+    }
+    if (s_eq(name, nlen, "random_hex")) {
+        int64_t nbytes = (nargs >= 1 && args[0].type == VAL_NUM) ? args[0].num : 16;
+        if (nbytes < 1) nbytes = 1;
+        if (nbytes > 256) nbytes = 256;
+        uint8_t raw[256];
+        petard_host_call(PETARD_FN_RANDOM_BYTES, 0, 0, raw, (uint64_t)nbytes);
+        static const char hex[] = "0123456789abcdef";
+        char *out = (char *)halloc((uint64_t)nbytes * 2u + 1u);
+        for (int64_t i = 0; i < nbytes; i++) {
+            out[i * 2] = hex[(raw[i] >> 4) & 0x0f];
+            out[i * 2 + 1] = hex[raw[i] & 0x0f];
+        }
+        return v_str(out, (uint32_t)(nbytes * 2));
+    }
+    if (s_eq(name, nlen, "json_encode") || s_eq(name, nlen, "json.encode")) {
+        JBuf jb;
+        jb.cap = 32768u;
+        jb.buf = (char *)halloc(jb.cap);
+        jb.len = 0;
+        json_encode_rec(&jb, nargs > 0 ? args[0] : v_nil(), 0);
+        return v_str(jb.buf, jb.len);
+    }
+    if ((s_eq(name, nlen, "json_decode") || s_eq(name, nlen, "json.decode")) && nargs >= 1) {
+        Val s = to_str_val(args[0]);
+        JParser jp = { s.str, s.slen, 0 };
+        return jp_parse_val(&jp, 0);
+    }
+    /* --- string.* stdlib --- */
+    if (s_eq(name, nlen, "string.len") && nargs >= 1) {
+        Val s = to_str_val(args[0]);
+        return v_num((int64_t)s.slen);
+    }
+    if (s_eq(name, nlen, "string.upper") && nargs >= 1) {
+        Val s = to_str_val(args[0]);
+        char *b = (char *)halloc(s.slen + 1u);
+        for (uint32_t i = 0; i < s.slen; i++) {
+            char c = s.str[i];
+            b[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+        }
+        return v_str(b, s.slen);
+    }
+    if (s_eq(name, nlen, "string.lower") && nargs >= 1) {
+        Val s = to_str_val(args[0]);
+        char *b = (char *)halloc(s.slen + 1u);
+        for (uint32_t i = 0; i < s.slen; i++) {
+            char c = s.str[i];
+            b[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        }
+        return v_str(b, s.slen);
+    }
+    if (s_eq(name, nlen, "string.sub") && nargs >= 2) {
+        Val s = to_str_val(args[0]);
+        int64_t sl = (int64_t)s.slen;
+        int64_t st = args[1].num;
+        int64_t en = (nargs >= 3) ? args[2].num : sl;
+        if (st < 0) st = sl + st + 1;
+        if (en < 0) en = sl + en + 1;
+        if (st < 1) st = 1;
+        if (en > sl) en = sl;
+        if (st > en || sl == 0) return v_str("", 0);
+        return v_str(s.str + (st - 1), (uint32_t)(en - st + 1));
+    }
+    if (s_eq(name, nlen, "string.rep") && nargs >= 2) {
+        Val s = to_str_val(args[0]);
+        int64_t cnt = args[1].num;
+        if (cnt <= 0 || s.slen == 0) return v_str("", 0);
+        if ((uint64_t)cnt * (uint64_t)s.slen > 32768u) cnt = 32768 / (int64_t)s.slen;
+        uint32_t tot = (uint32_t)cnt * s.slen;
+        char *b = (char *)halloc(tot + 1u);
+        for (int64_t r = 0; r < cnt; r++) {
+            for (uint32_t i = 0; i < s.slen; i++) b[(uint32_t)r * s.slen + i] = s.str[i];
+        }
+        return v_str(b, tot);
+    }
+    if (s_eq(name, nlen, "string.reverse") && nargs >= 1) {
+        Val s = to_str_val(args[0]);
+        char *b = (char *)halloc(s.slen + 1u);
+        for (uint32_t i = 0; i < s.slen; i++) b[i] = s.str[s.slen - 1u - i];
+        return v_str(b, s.slen);
+    }
+    if (s_eq(name, nlen, "string.find") && nargs >= 2) {
+        Val hay = to_str_val(args[0]);
+        Val ndl = to_str_val(args[1]);
+        int64_t init = (nargs >= 3) ? args[2].num : 1;
+        if (init < 0) init = (int64_t)hay.slen + init + 1;
+        if (init < 1) init = 1;
+        if (ndl.slen == 0) return v_num(init);
+        if ((uint64_t)(init - 1) + ndl.slen > hay.slen) return v_nil();
+        for (uint32_t i = (uint32_t)(init - 1); i + ndl.slen <= hay.slen; i++) {
+            if (s_eq2(hay.str + i, ndl.slen, ndl.str, ndl.slen)) return v_num((int64_t)(i + 1u));
+        }
+        return v_nil();
+    }
+    if (s_eq(name, nlen, "string.byte") && nargs >= 1) {
+        Val s = to_str_val(args[0]);
+        int64_t idx = (nargs >= 2) ? args[1].num : 1;
+        if (idx < 0) idx = (int64_t)s.slen + idx + 1;
+        if (idx < 1 || idx > (int64_t)s.slen) return v_nil();
+        return v_num((unsigned char)s.str[idx - 1]);
+    }
+    if (s_eq(name, nlen, "string.char")) {
+        char *b = (char *)halloc(nargs + 1u);
+        for (uint32_t i = 0; i < nargs; i++) b[i] = (char)(args[i].num & 0xff);
+        return v_str(b, nargs);
+    }
+    if (s_eq(name, nlen, "string.trim") && nargs >= 1) {
+        Val s = to_str_val(args[0]);
+        uint32_t st = 0, en = s.slen;
+        while (st < en && (s.str[st] == ' ' || s.str[st] == '\t' || s.str[st] == '\r' || s.str[st] == '\n')) st++;
+        while (en > st && (s.str[en - 1] == ' ' || s.str[en - 1] == '\t' || s.str[en - 1] == '\r' || s.str[en - 1] == '\n')) en--;
+        return v_str(s.str + st, en - st);
+    }
+    if (s_eq(name, nlen, "string.startswith") && nargs >= 2) {
+        Val s = to_str_val(args[0]), p = to_str_val(args[1]);
+        return v_bool(s.slen >= p.slen && s_eq2(s.str, p.slen, p.str, p.slen));
+    }
+    if (s_eq(name, nlen, "string.endswith") && nargs >= 2) {
+        Val s = to_str_val(args[0]), p = to_str_val(args[1]);
+        return v_bool(s.slen >= p.slen && s_eq2(s.str + (s.slen - p.slen), p.slen, p.str, p.slen));
+    }
+    if (s_eq(name, nlen, "string.split") && nargs >= 2) {
+        Val s = to_str_val(args[0]), sep = to_str_val(args[1]);
+        LuaTable *t = tbl_new(8);
+        int64_t idx = 1;
+        if (sep.slen == 0) {
+            tbl_set(t, v_num(1), s);
+            return v_table(t);
+        }
+        uint32_t start = 0;
+        for (uint32_t i = 0; i + sep.slen <= s.slen; ) {
+            if (s_eq2(s.str + i, sep.slen, sep.str, sep.slen)) {
+                tbl_set(t, v_num(idx++), v_str(s.str + start, i - start));
+                i += sep.slen;
+                start = i;
+            } else {
+                i++;
+            }
+        }
+        tbl_set(t, v_num(idx), v_str(s.str + start, s.slen - start));
+        return v_table(t);
+    }
+    if (s_eq(name, nlen, "string.replace") && nargs >= 3) {
+        Val s = to_str_val(args[0]), oldv = to_str_val(args[1]), newv = to_str_val(args[2]);
+        if (oldv.slen == 0) return s;
+        char *b = (char *)halloc(32768u);
+        uint32_t out = 0;
+        for (uint32_t i = 0; i < s.slen; ) {
+            if (i + oldv.slen <= s.slen && s_eq2(s.str + i, oldv.slen, oldv.str, oldv.slen)) {
+                for (uint32_t k = 0; k < newv.slen && out < 32767u; k++) b[out++] = newv.str[k];
+                i += oldv.slen;
+            } else {
+                if (out < 32767u) b[out++] = s.str[i];
+                i++;
+            }
+        }
+        return v_str(b, out);
+    }
+    /* --- table.* stdlib --- */
+    if (s_eq(name, nlen, "table.insert") && nargs >= 2 && args[0].type == VAL_TABLE && args[0].tbl) {
+        LuaTable *t = args[0].tbl;
+        uint32_t len = tbl_seq_len(t);
+        if (nargs == 2) {
+            tbl_set(t, v_num((int64_t)(len + 1u)), args[1]);
+        } else {
+            int64_t pos = args[1].num;
+            if (pos < 1) pos = 1;
+            if (pos > (int64_t)(len + 1u)) pos = (int64_t)(len + 1u);
+            for (int64_t i = (int64_t)len; i >= pos; i--) {
+                tbl_set(t, v_num(i + 1), tbl_get(t, v_num(i)));
+            }
+            tbl_set(t, v_num(pos), args[2]);
+        }
+        return v_nil();
+    }
+    if (s_eq(name, nlen, "table.remove") && nargs >= 1 && args[0].type == VAL_TABLE && args[0].tbl) {
+        LuaTable *t = args[0].tbl;
+        uint32_t len = tbl_seq_len(t);
+        if (len == 0) return v_nil();
+        int64_t pos = (nargs >= 2) ? args[1].num : (int64_t)len;
+        if (pos < 1 || pos > (int64_t)len) return v_nil();
+        Val removed = tbl_get(t, v_num(pos));
+        for (int64_t i = pos; i < (int64_t)len; i++) {
+            tbl_set(t, v_num(i), tbl_get(t, v_num(i + 1)));
+        }
+        tbl_set(t, v_num((int64_t)len), v_nil());
+        return removed;
+    }
+    if (s_eq(name, nlen, "table.concat") && nargs >= 1 && args[0].type == VAL_TABLE && args[0].tbl) {
+        LuaTable *t = args[0].tbl;
+        Val sep = (nargs >= 2) ? to_str_val(args[1]) : v_str("", 0);
+        uint32_t len = tbl_seq_len(t);
+        char *b = (char *)halloc(32768u);
+        uint32_t out = 0;
+        for (uint32_t i = 1; i <= len; i++) {
+            if (i > 1) {
+                for (uint32_t k = 0; k < sep.slen && out < 32767u; k++) b[out++] = sep.str[k];
+            }
+            Val sv = to_str_val(tbl_get(t, v_num((int64_t)i)));
+            for (uint32_t k = 0; k < sv.slen && out < 32767u; k++) b[out++] = sv.str[k];
+        }
+        return v_str(b, out);
+    }
+    if (s_eq(name, nlen, "table.len") && nargs >= 1 && args[0].type == VAL_TABLE && args[0].tbl) {
+        return v_num((int64_t)args[0].tbl->len);
+    }
+    if (s_eq(name, nlen, "table.keys") && nargs >= 1 && args[0].type == VAL_TABLE && args[0].tbl) {
+        LuaTable *t = args[0].tbl;
+        LuaTable *kt = tbl_new(t->len > 8 ? t->len : 8);
+        for (uint32_t i = 0; i < t->len; i++) {
+            tbl_set(kt, v_num((int64_t)(i + 1u)), t->entries[i].key);
+        }
+        return v_table(kt);
+    }
+    /* --- math.* stdlib --- */
+    if (s_eq(name, nlen, "math.abs") && nargs >= 1) {
+        int64_t x = args[0].num;
+        return v_num(x < 0 ? -x : x);
+    }
+    if (s_eq(name, nlen, "math.floor") && nargs >= 1) return v_num(args[0].num);
+    if (s_eq(name, nlen, "math.ceil") && nargs >= 1) return v_num(args[0].num);
+    if (s_eq(name, nlen, "math.min") && nargs >= 1) {
+        int64_t best = args[0].num;
+        for (uint32_t i = 1; i < nargs; i++) if (args[i].num < best) best = args[i].num;
+        return v_num(best);
+    }
+    if (s_eq(name, nlen, "math.max") && nargs >= 1) {
+        int64_t best = args[0].num;
+        for (uint32_t i = 1; i < nargs; i++) if (args[i].num > best) best = args[i].num;
+        return v_num(best);
+    }
+    if (s_eq(name, nlen, "math.clamp") && nargs >= 3) {
+        int64_t x = args[0].num, lo = args[1].num, hi = args[2].num;
+        if (x < lo) x = lo;
+        if (x > hi) x = hi;
+        return v_num(x);
+    }
+    if (s_eq(name, nlen, "math.random")) {
+        uint64_t r = prng_next();
+        if (nargs == 0) return v_num((int64_t)(r & 0x7fffffffULL));
+        if (nargs == 1 && args[0].num >= 1) return v_num((int64_t)(r % (uint64_t)args[0].num) + 1);
+        if (nargs >= 2 && args[1].num >= args[0].num) {
+            uint64_t span = (uint64_t)(args[1].num - args[0].num) + 1ULL;
+            return v_num(args[0].num + (int64_t)(r % span));
+        }
+        return v_num(0);
+    }
     for (uint32_t i = 0; i < g_nfuncs; i++) {
         if (s_eq2(g_funcs[i].name, g_funcs[i].nlen, name, nlen)) {
             Func *f = &g_funcs[i];
@@ -617,34 +1135,91 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
     petard_abort(5, "lua: unknown function", 21);
 }
 
+static Val parse_table_literal(void) {
+    LuaTable *t = tbl_new(8);
+    int64_t arr_idx = 1;
+    while (peek().kind != TK_RBRACE && peek().kind != TK_EOF) {
+        if (match(TK_LBRACKET)) {
+            Val k = eval_expr();
+            expect(TK_RBRACKET);
+            expect(TK_ASSIGN);
+            Val v = eval_expr();
+            tbl_set(t, k, v);
+        } else if (peek().kind == TK_IDENT && g_pos + 1 < g_ntoks && g_toks[g_pos + 1].kind == TK_ASSIGN) {
+            Tok k = next_tok();
+            next_tok(); /* '=' */
+            Val v = eval_expr();
+            tbl_set(t, v_str(k.text, k.len), v);
+        } else {
+            Val v = eval_expr();
+            tbl_set(t, v_num(arr_idx++), v);
+        }
+        if (!match(TK_COMMA) && !match(TK_SEMI)) break;
+    }
+    expect(TK_RBRACE);
+    return v_table(t);
+}
+
+static Val eval_call_args(const char *fn_name, uint32_t fn_len) {
+    Val args[8];
+    uint32_t nargs = 0;
+    if (peek().kind != TK_RPAREN) {
+        do {
+            if (nargs < 8) args[nargs++] = eval_expr();
+            else (void)eval_expr();
+        } while (match(TK_COMMA));
+    }
+    expect(TK_RPAREN);
+    return call_func(fn_name, fn_len, args, nargs);
+}
+
 static Val eval_primary(void) {
     Tok t = next_tok();
+    Val v = v_nil();
     if (t.kind == TK_NUM) return v_num(t.num);
     if (t.kind == TK_STR) return v_str(t.text, t.len);
     if (t.kind == TK_TRUE) return v_bool(1);
     if (t.kind == TK_FALSE) return v_bool(0);
     if (t.kind == TK_NIL) return v_nil();
-    if (t.kind == TK_LPAREN) {
-        Val v = eval_expr();
+    if (t.kind == TK_LBRACE) {
+        v = parse_table_literal();
+    } else if (t.kind == TK_LPAREN) {
+        v = eval_expr();
         expect(TK_RPAREN);
-        return v;
-    }
-    if (t.kind == TK_IDENT) {
-        if (match(TK_LPAREN)) {
-            Val args[8];
-            uint32_t nargs = 0;
-            if (peek().kind != TK_RPAREN) {
-                do {
-                    if (nargs < 8) args[nargs++] = eval_expr();
-                    else (void)eval_expr();
-                } while (match(TK_COMMA));
-            }
-            expect(TK_RPAREN);
-            return call_func(t.text, t.len, args, nargs);
+    } else if (t.kind == TK_IDENT) {
+        /* Support stdlib dotted calls: string.sub(...), table.insert(...), math.max(...), json.encode(...) */
+        if (peek().kind == TK_DOT && g_pos + 2 < g_ntoks &&
+            g_toks[g_pos + 1].kind == TK_IDENT && g_toks[g_pos + 2].kind == TK_LPAREN) {
+            next_tok(); /* '.' */
+            Tok m = next_tok();
+            next_tok(); /* '(' */
+            char *qname = (char *)halloc(t.len + 1u + m.len + 1u);
+            for (uint32_t i = 0; i < t.len; i++) qname[i] = t.text[i];
+            qname[t.len] = '.';
+            for (uint32_t i = 0; i < m.len; i++) qname[t.len + 1u + i] = m.text[i];
+            v = eval_call_args(qname, t.len + 1u + m.len);
+        } else if (match(TK_LPAREN)) {
+            v = eval_call_args(t.text, t.len);
+        } else {
+            v = get_var(t.text, t.len);
         }
-        return get_var(t.text, t.len);
+    } else {
+        petard_abort(6, "lua: expected expression", 24);
     }
-    petard_abort(6, "lua: expected expression", 24);
+    /* Postfix indexing: expr.field and expr[key] */
+    while (peek().kind == TK_DOT || peek().kind == TK_LBRACKET) {
+        if (match(TK_DOT)) {
+            Tok f = next_tok();
+            if (f.kind != TK_IDENT) petard_abort(6, "lua: expected field name", 24);
+            v = (v.type == VAL_TABLE) ? tbl_get(v.tbl, v_str(f.text, f.len)) : v_nil();
+        } else {
+            next_tok(); /* '[' */
+            Val k = eval_expr();
+            expect(TK_RBRACKET);
+            v = (v.type == VAL_TABLE) ? tbl_get(v.tbl, k) : v_nil();
+        }
+    }
+    return v;
 }
 
 static Val eval_unary(void) {
@@ -652,7 +1227,9 @@ static Val eval_unary(void) {
     if (match(TK_NOT)) return v_bool(!is_truthy(eval_unary()));
     if (match(TK_HASH)) {
         Val v = eval_unary();
-        return v_num(v.type == VAL_STR ? (int64_t)v.slen : 0);
+        if (v.type == VAL_STR) return v_num((int64_t)v.slen);
+        if (v.type == VAL_TABLE) return v_num((int64_t)tbl_seq_len(v.tbl));
+        return v_num(0);
     }
     return eval_primary();
 }
@@ -737,6 +1314,10 @@ static void exec_stmt(void) {
         set_var(id.text, id.len, v, 1);
         return;
     }
+    if (match(TK_BREAK)) {
+        g_breaking = 1;
+        return;
+    }
     if (match(TK_RETURN)) {
         if (peek().kind != TK_END && peek().kind != TK_ELSE && peek().kind != TK_ELSEIF && peek().kind != TK_EOF) {
             g_ret_val = eval_expr();
@@ -811,6 +1392,7 @@ static void exec_stmt(void) {
             }
             exec_block(TK_END, TK_EOF, TK_EOF);
             if (g_returning) break;
+            if (g_breaking) { g_breaking = 0; g_pos = cond_pos; (void)eval_expr(); expect(TK_DO); skip_block(); break; }
             expect(TK_END);
         }
         return;
@@ -831,6 +1413,7 @@ static void exec_stmt(void) {
             g_pos = body_pos;
             exec_block(TK_END, TK_EOF, TK_EOF);
             if (g_returning) break;
+            if (g_breaking) { g_breaking = 0; break; }
             cur += step;
         }
         pop_scope(g_depth);
@@ -848,11 +1431,51 @@ static void exec_stmt(void) {
         set_var(id.text, id.len, v, 0);
         return;
     }
+    /* Indexed table assignment: t.k = v or t[k] = v (with chained nesting) */
+    if (peek().kind == TK_IDENT && g_pos + 1 < g_ntoks &&
+        (g_toks[g_pos + 1].kind == TK_DOT || g_toks[g_pos + 1].kind == TK_LBRACKET)) {
+        uint32_t saved_pos = g_pos;
+        Tok base_id = next_tok();
+        Val cur = get_var(base_id.text, base_id.len);
+        Val last_key = v_nil();
+        LuaTable *parent = 0;
+        int is_assign = 0;
+        while (peek().kind == TK_DOT || peek().kind == TK_LBRACKET) {
+            if (peek().kind == TK_DOT && g_pos + 2 < g_ntoks &&
+                g_toks[g_pos + 1].kind == TK_IDENT && g_toks[g_pos + 2].kind == TK_LPAREN) {
+                /* Dotted function call (e.g. table.insert(...)), not an assignment */
+                is_assign = 0;
+                break;
+            }
+            if (cur.type != VAL_TABLE || !cur.tbl) { is_assign = 0; break; }
+            parent = cur.tbl;
+            if (match(TK_DOT)) {
+                Tok f = next_tok();
+                if (f.kind != TK_IDENT) { is_assign = 0; break; }
+                last_key = v_str(f.text, f.len);
+            } else {
+                next_tok(); /* '[' */
+                last_key = eval_expr();
+                expect(TK_RBRACKET);
+            }
+            if (match(TK_ASSIGN)) {
+                is_assign = 1;
+                break;
+            }
+            cur = tbl_get(parent, last_key);
+        }
+        if (is_assign && parent) {
+            Val rv = eval_expr();
+            tbl_set(parent, last_key, rv);
+            return;
+        }
+        g_pos = saved_pos;
+    }
     (void)eval_expr();
 }
 
 static void exec_block(int stop1, int stop2, int stop3) {
-    while (!g_returning) {
+    while (!g_returning && !g_breaking) {
         int k = peek().kind;
         if (k == TK_EOF || k == stop1 || k == stop2 || k == stop3) break;
         exec_stmt();

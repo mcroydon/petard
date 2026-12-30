@@ -32,6 +32,17 @@ pub struct RawVcpuState {
     pub gprs: [u64; 31]
 }
 
+@derive(Copy)
+@repr(C)
+pub struct DirtyStats {
+    pub total_pages: u64
+    pub last_dirty_pages: u64
+    pub total_restores: u64
+    pub incremental_restores: u64
+    pub total_dirty_pages_restored: u64
+    pub total_bytes_saved: u64
+}
+
 pub extern service Sys {
     fn available() -> i32 = "petard_hv_available"
     fn arch() -> u32 = "petard_hv_arch"
@@ -50,6 +61,7 @@ pub extern service Sys {
     fn snapshot_ram_size(handle: u64) -> u64 = "petard_hv_snapshot_ram_size"
     fn snapshot_ram_save(handle: u64, mut dst: [u8]) -> i32 = "petard_hv_snapshot_ram_save"
     fn snapshot_ram_restore(handle: u64, src: [u8]) -> i32 = "petard_hv_snapshot_ram_restore"
+    fn dirty_stats(handle: u64, mut out_stats: DirtyStats) -> i32 = "petard_hv_dirty_stats"
     fn spawn_child(argv_nul: [u8]) -> i32 = "petard_hv_spawn_child"
     fn stop_child(pid: i32) -> i32 = "petard_hv_stop_child"
     fn unlink_path(path: [u8]) -> i32 = "petard_hv_unlink_path"
@@ -207,4 +219,17 @@ pub fn Vm.snapshot_ram_restore(vm: Vm, data: [u8]) needs { Sys } fails { Error }
     if rc != 0i32 {
         fail Error { code: rc, detail: "snapshot_ram_restore failed: ${rc}" }
     }
+}
+
+pub fn Vm.dirty_stats(vm: Vm) -> DirtyStats needs { Sys } {
+    let st = DirtyStats {
+        total_pages: 0u64
+        last_dirty_pages: 0u64
+        total_restores: 0u64
+        incremental_restores: 0u64
+        total_dirty_pages_restored: 0u64
+        total_bytes_saved: 0u64
+    }
+    let _ = Sys.dirty_stats(vm.handle, mut st)
+    st
 }

@@ -486,6 +486,30 @@ pub fn DirectRuntime.dispatch(
     )
 }
 
+/// Returns aggregated dirty-page incremental snapshot restore statistics across all warm VM slots.
+pub fn DirectRuntime.dirty_stats(rt: DirectRuntime) -> hv.DirtyStats needs { hv.Sys } {
+    let agg = hv.DirtyStats {
+        total_pages: 0u64
+        last_dirty_pages: 0u64
+        total_restores: 0u64
+        incremental_restores: 0u64
+        total_dirty_pages_restored: 0u64
+        total_bytes_saved: 0u64
+    }
+    for i in 0u64..rt.hot.len() {
+        let st = rt.hot[i].sb.dirty_stats()
+        if i == 0u64 {
+            agg.total_pages = st.total_pages
+            agg.last_dirty_pages = st.last_dirty_pages
+        }
+        agg.total_restores = agg.total_restores + st.total_restores
+        agg.incremental_restores = agg.incremental_restores + st.incremental_restores
+        agg.total_dirty_pages_restored = agg.total_dirty_pages_restored + st.total_dirty_pages_restored
+        agg.total_bytes_saved = agg.total_bytes_saved + st.total_bytes_saved
+    }
+    agg
+}
+
 /// Dispatches one parsed HTTP request with full direct in-process Blood-to-Blood storage hooks
 /// for `bloodkey` KV, `b4` R2 objects, and `bloodrow` SQLite 3 queries.
 pub fn DirectRuntime.dispatch_with_storage(
@@ -505,7 +529,8 @@ pub fn DirectRuntime.dispatch_with_storage(
     // Control plane endpoints
     if req.method == "GET" && req_path == "/health" {
         let inproc = if hv.supports_inproc_pool() { "true" } else { "false" }
-        let h_json = "{\"ok\":true,\"mode\":\"direct\",\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${rt.apps.len()},\"kv_backend\":\"${rt.kv_kind}\",\"worker_id\":0,\"pool_workers\":${rt.pool_slots},\"inproc_pool\":${inproc},\"mapped_kb\":${rt.metrics.mapped_kb},\"snap_kb\":${rt.metrics.snap_kb}}\n"
+        let ds = rt.dirty_stats()
+        let h_json = "{\"ok\":true,\"mode\":\"direct\",\"version\":\"${abi.PETARD_VERSION}\",\"arch\":\"${abi.arch_name(hv.host_arch())}\",\"apps\":${rt.apps.len()},\"kv_backend\":\"${rt.kv_kind}\",\"worker_id\":0,\"pool_workers\":${rt.pool_slots},\"inproc_pool\":${inproc},\"mapped_kb\":${rt.metrics.mapped_kb},\"snap_kb\":${rt.metrics.snap_kb},\"dirty_incremental_restores\":${ds.incremental_restores},\"dirty_last_pages\":${ds.last_dirty_pages},\"dirty_total_pages\":${ds.total_pages},\"dirty_bytes_saved\":${ds.total_bytes_saved}}\n"
         return DirectResponse.simple(200u32, "application/json", std.bytes.of_str(h_json))
     }
     if req.method == "GET" && req_path == "/v1/metrics" {

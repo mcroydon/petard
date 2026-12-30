@@ -97,9 +97,19 @@ int32_t petard_hv_restore_vcpu(uint64_t handle, const petard_vcpu_state_t *state
 
 /* Snapshot all writable (PETARD_MEM_WRITE) guest RAM into caller-provided buffer.
  * Returns total bytes required/written; if dst == NULL, just returns required size. */
+typedef struct {
+    uint64_t total_pages;
+    uint64_t last_dirty_pages;
+    uint64_t total_restores;
+    uint64_t incremental_restores;
+    uint64_t total_dirty_pages_restored;
+    uint64_t total_bytes_saved;
+} petard_dirty_stats_t;
+
 uint64_t petard_hv_snapshot_ram_size(uint64_t handle);
 int32_t petard_hv_snapshot_ram_save(uint64_t handle, uint8_t *dst, size_t cap);
 int32_t petard_hv_snapshot_ram_restore(uint64_t handle, const uint8_t *src, size_t len);
+int32_t petard_hv_dirty_stats(uint64_t handle, petard_dirty_stats_t *out_stats);
 
 /* Multi-process worker pool & Unix socket helpers (implemented in petard_pool.c). */
 int32_t petard_hv_spawn_child(const uint8_t *argv_nul, size_t len);
