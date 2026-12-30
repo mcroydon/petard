@@ -531,6 +531,32 @@ pub fn Sandbox.run_with_storage(
     run_core(sb, input, mut bridge, true, on_kv_get, on_kv_set, true, on_r2_get, on_r2_put, on_r2_del, on_sql_query)?
 }
 
+/// Execute the guest using `bridge.kv_backend` (e.g. `bloodkey://` RESP2) for KV while routing
+/// R2 (`b4`) and SQL (`bloodrow`) hostcalls to remote HTTP backend hooks.
+pub fn Sandbox.run_with_remote_storage(
+    sb: Sandbox
+    input: [u8]
+    mut bridge: HostBridge
+    on_r2_get: (str, str, u64) -> Option<Vec<u8>>
+    on_r2_put: (str, str, [u8]) -> bool
+    on_r2_del: (str, str) -> bool
+    on_sql_query: (str, str, u64) -> Option<Vec<u8>>
+) -> RunResult needs { hv.Sys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { SandboxError } {
+    run_core(
+        sb,
+        input,
+        mut bridge,
+        false,
+        { _k, _c => .None },
+        { _k, _v => false },
+        true,
+        on_r2_get,
+        on_r2_put,
+        on_r2_del,
+        on_sql_query,
+    )?
+}
+
 priv fn run_core(
     sb: Sandbox
     input: [u8]

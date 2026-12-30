@@ -470,6 +470,110 @@ def main():
         if mock_bk is not None:
             mock_bk.close()
 
+    # 13. Remote HTTP --r2-backend & --sql-backend parity in standalone `petard daemon`
+    import http.server
+    r2_objs = {}
+    sql_seen = []
+
+    class MockStorageHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_PUT(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(ln) if ln > 0 else b""
+            r2_objs[self.path] = body
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path in r2_objs:
+                b = r2_objs[self.path]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def do_DELETE(self):
+            r2_objs.pop(self.path, None)
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(ln) if ln > 0 else b""
+            sql_seen.append((self.path, body.decode("utf-8", errors="replace")))
+            out = b'{"ok":true,"columns":["v"],"rows":[{"v":7}]}\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    st_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockStorageHandler)
+    st_port = st_srv.server_address[1]
+    st_thr = threading.Thread(target=st_srv.serve_forever, daemon=True)
+    st_thr.start()
+
+    rem_port = free_port()
+    rem_proc = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="petard_rem_") as rtd:
+            lua_p = os.path.join(rtd, "storage.lua")
+            with open(lua_p, "w") as f:
+                f.write(
+                    'r2_put("edge", "hello.txt", req_body())\n'
+                    'local v = r2_get("edge", "hello.txt") or ""\n'
+                    'local q = sql_query("appdb", "SELECT 7 AS v") or ""\n'
+                    'write(json.encode({ r2 = v, sql = json.decode(q) }))\n'
+                )
+            cfg_p = os.path.join(rtd, "workers.toml")
+            with open(cfg_p, "w") as f:
+                f.write(
+                    f'bind = "127.0.0.1"\nport = {rem_port}\nworkers = 1\n'
+                    f'lua_guest = "{os.path.join(ROOT, "target", "guests", "lua_guest.bin")}"\n'
+                    f'[[app]]\nname = "st"\nkind = "lua"\nroute = "/st"\nsrc = "{lua_p}"\n'
+                    f'allow_r2 = true\nallow_sql = true\n'
+                )
+            rem_proc = subprocess.Popen(
+                [
+                    PETARD, "daemon", "--config", cfg_p,
+                    "--r2-backend", f"http://127.0.0.1:{st_port}",
+                    "--sql-backend", f"http://127.0.0.1:{st_port}",
+                ],
+                cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            for _ in range(60):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{rem_port}/health", timeout=1.0) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+            req_st = urllib.request.Request(f"http://127.0.0.1:{rem_port}/st", data=b"dist-r2-ok", method="POST")
+            with urllib.request.urlopen(req_st, timeout=3.0) as r:
+                st_j = json.loads(r.read().decode())
+            check(
+                "workers:remote_r2_and_sql_backends",
+                st_j.get("r2") == "dist-r2-ok"
+                and st_j.get("sql", {}).get("ok") is True
+                and r2_objs.get("/edge/hello.txt") == b"dist-r2-ok"
+                and any("/v1/databases/appdb/query" in p for p, _ in sql_seen),
+                f"reply={st_j}",
+            )
+    finally:
+        if rem_proc is not None:
+            kill_proc_group(rem_proc)
+        st_srv.shutdown()
+        st_srv.server_close()
+
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
     print(f"\nSummary: {passed}/{total} Blood Edge Workers stack probes passed")

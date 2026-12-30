@@ -84,6 +84,8 @@ pub struct Config {
     pub wasm_guest_path: str
     pub pol: policy.SandboxPolicy
     pub kv_backend: Option<kvclient.BackendConfig>
+    pub r2_backend: str = ""
+    pub sql_backend: str = ""
     pub secrets: Vec<petard.SecretHeader>
     pub apps: Vec<AppSpec>
 }
@@ -164,6 +166,82 @@ priv fn consume_hot_vec(move v: Vec<HotVm>) needs { hv.Sys } {
     for vm in move v {
         HotVm.close(move vm)
     }
+}
+
+priv struct RemoteHttpReq {
+    base_url: str
+    method: str
+    path: str
+    content_type: str
+}
+
+priv fn parse_remote_hp(url: str) -> Option<(str, u16)> {
+    let s = url.trim()
+    let b = std.bytes.of_str(s)
+    let off = 0u64
+    if s.starts_with("http://") { off = 7u64 }
+    let end = b.len()
+    for i in off..b.len() {
+        if b[i] == 47u8 { end = i; break }
+    }
+    let hp = std.text.from_utf8_lossy(b[off..end])
+    if hp.is_empty() { return .None }
+    let hpb = std.bytes.of_str(hp)
+    let colon: Option<u64> = for i in 0u64..hpb.len() {
+        if hpb[i] == 58u8 { break .Some(i) }
+    } else { .None }
+    match colon {
+        .Some(ci) => {
+            let h = std.text.from_utf8_lossy(hpb[0u64..ci])
+            let ps = std.text.from_utf8_lossy(hpb[(ci + 1u64)..hpb.len()])
+            let p = try { std.num.parse_u64(ps)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if p == 0u64 || p > 65535u64 { return .None }
+            .Some((if h == "localhost" { "127.0.0.1" } else { h }, p.to_u16()))
+        }
+        .None => .Some((if hp == "localhost" { "127.0.0.1" } else { hp.clone() }, 80u16))
+    }
+}
+
+priv fn remote_http_call(req: RemoteHttpReq, body: [u8]) -> Option<(u16, Vec<u8>)> needs { std.sys.Net } {
+    let .Some((host, port)) = parse_remote_hp(req.base_url) else { return .None }
+    let saddr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => return .None }
+    let fd = try { std.sys.Net.connect(saddr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let ct_hdr = if req.content_type.is_empty() { "" } else { "Content-Type: ${req.content_type}\r\n" }
+    let head = "${req.method} ${req.path} HTTP/1.1\r\nHost: ${host}:${port}\r\n${ct_hdr}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let ok_s = try {
+        std.sys.Net.send(fd, std.bytes.of_str(head))?
+        if !body.is_empty() { std.sys.Net.send(fd, body)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok_s { return .None }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while rx.len() < 4_194_304u64 {
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 16384u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    let v = rx.view_of()
+    let .Some(hend) = find_header_end(v) else { return .None }
+    let hstr = std.text.from_utf8_lossy(v[0u64..hend])
+    let lines = hstr.split("\r\n")
+    let parts = if !lines.is_empty() { lines[0u64].split(" ") } else { [] }
+    if parts.len() < 2u64 { return .None }
+    let code = (try { std.num.parse_u64(parts[1u64])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }).to_u16()
+    let out = Vec.with_capacity<u8>(v.len() - hend)
+    for i in hend..v.len() { out.push(v[i]) }
+    .Some((code, move out))
+}
+
+priv fn safe_url_segment(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() || b.len() > 256u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 63u8 || c == 35u8 || c == 127u8 { return false }
+    }
+    true
 }
 
 priv fn json_esc(s: str) -> str {
@@ -550,6 +628,10 @@ pub fn serve(move config: Config) -> i32 needs {
     let banner = "petard daemon ${abi.PETARD_VERSION} listening on ${listen_desc} (apps=${apps.len()}, kv=${kv_kind}, worker=${config.worker_id}/${eff_pool}, mapped=${mapped_kb}KB, warm_snap=${snap_kb}KB)\n"
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(banner))?; true } catch { std.sys.IoError { .. } => false }
 
+    let r2_backend_url = config.r2_backend.clone()
+    let sql_backend_url = config.sql_backend.clone()
+    let has_remote_storage = !r2_backend_url.is_empty() || !sql_backend_url.is_empty()
+
     let bridge = petard.HostBridge.empty()
     bridge.kv_backend = move config.kv_backend
     for sec in move config.secrets {
@@ -738,7 +820,76 @@ pub fn serve(move config: Config) -> i32 needs {
                                 bridge.kv_namespace = apps[idx].kv_namespace.clone()
                                 hot[0u64].sb.pol = clone_policy(apps[idx].pol)
                                 let run_res: Option<petard.RunResult> = try {
-                                    .Some(hot[0u64].sb.run_with_bridge(guest_input, mut bridge)?)
+                                    if has_remote_storage {
+                                        .Some(hot[0u64].sb.run_with_remote_storage(
+                                            guest_input,
+                                            mut bridge,
+                                            { bucket, key, max_cap =>
+                                                if r2_backend_url.is_empty() || !safe_url_segment(bucket) || !safe_url_segment(key) { return .None }
+                                                let empty_b: [u8; 0] = []
+                                                match remote_http_call(RemoteHttpReq { base_url: r2_backend_url.clone(), method: "GET", path: "/${bucket}/${key}", content_type: "" }, empty_b) {
+                                                    .Some((code, b)) if code == 200u16 => {
+                                                        let lim = if b.len() < max_cap { b.len() } else { max_cap }
+                                                        let out = Vec.with_capacity<u8>(lim)
+                                                        for k in 0u64..lim { out.push(b[k]) }
+                                                        .Some(move out)
+                                                    }
+                                                    _ => .None
+                                                }
+                                            },
+                                            { bucket, key, val =>
+                                                if r2_backend_url.is_empty() || !safe_url_segment(bucket) || !safe_url_segment(key) { return false }
+                                                match remote_http_call(RemoteHttpReq { base_url: r2_backend_url.clone(), method: "PUT", path: "/${bucket}/${key}", content_type: "application/octet-stream" }, val) {
+                                                    .Some((code, _)) if code >= 200u16 && code < 300u16 => true
+                                                    .Some((code, _)) if code == 404u16 => {
+                                                        let empty_b: [u8; 0] = []
+                                                        let _ = remote_http_call(RemoteHttpReq { base_url: r2_backend_url.clone(), method: "PUT", path: "/${bucket}", content_type: "" }, empty_b)
+                                                        match remote_http_call(RemoteHttpReq { base_url: r2_backend_url.clone(), method: "PUT", path: "/${bucket}/${key}", content_type: "application/octet-stream" }, val) {
+                                                            .Some((c2, _)) if c2 >= 200u16 && c2 < 300u16 => true
+                                                            _ => false
+                                                        }
+                                                    }
+                                                    _ => false
+                                                }
+                                            },
+                                            { bucket, key =>
+                                                if r2_backend_url.is_empty() || !safe_url_segment(bucket) || !safe_url_segment(key) { return false }
+                                                let empty_b: [u8; 0] = []
+                                                match remote_http_call(RemoteHttpReq { base_url: r2_backend_url.clone(), method: "DELETE", path: "/${bucket}/${key}", content_type: "" }, empty_b) {
+                                                    .Some((code, _)) if code >= 200u16 && code < 300u16 => true
+                                                    _ => false
+                                                }
+                                            },
+                                            { db, sql_s, max_cap =>
+                                                if sql_backend_url.is_empty() || !safe_url_segment(db) { return .None }
+                                                let qbody = "{\"sql\":\"${json_esc(sql_s)}\",\"params\":[]}"
+                                                let qbytes = std.bytes.of_str(qbody)
+                                                let resp_opt: Option<Vec<u8>> = match remote_http_call(RemoteHttpReq { base_url: sql_backend_url.clone(), method: "POST", path: "/v1/databases/${db}/query", content_type: "application/json" }, qbytes) {
+                                                    .Some((code, b)) if code == 200u16 => .Some(move b)
+                                                    .Some((code, _)) if code == 404u16 => {
+                                                        let cbody = "{\"name\":\"${json_esc(db)}\"}"
+                                                        let _ = remote_http_call(RemoteHttpReq { base_url: sql_backend_url.clone(), method: "POST", path: "/v1/databases", content_type: "application/json" }, std.bytes.of_str(cbody))
+                                                        match remote_http_call(RemoteHttpReq { base_url: sql_backend_url.clone(), method: "POST", path: "/v1/databases/${db}/query", content_type: "application/json" }, qbytes) {
+                                                            .Some((c2, b2)) if c2 == 200u16 => .Some(move b2)
+                                                            _ => .None
+                                                        }
+                                                    }
+                                                    _ => .None
+                                                }
+                                                match resp_opt {
+                                                    .Some(b) => {
+                                                        let lim = if b.len() < max_cap { b.len() } else { max_cap }
+                                                        let out = Vec.with_capacity<u8>(lim)
+                                                        for k in 0u64..lim { out.push(b[k]) }
+                                                        .Some(move out)
+                                                    }
+                                                    .None => .None
+                                                }
+                                            },
+                                        )?)
+                                    } else {
+                                        .Some(hot[0u64].sb.run_with_bridge(guest_input, mut bridge)?)
+                                    }
                                 } catch {
                                     petard.SandboxError { .. } => .None
                                 }

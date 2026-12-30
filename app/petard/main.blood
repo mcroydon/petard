@@ -351,6 +351,8 @@ priv fn cmd_daemon(args: [str]) -> i32 needs {
     let lua_guest = "target/guests/lua_guest.bin"
     let wasm_guest = "target/guests/wasm_guest.bin"
     let kv_url = ""
+    let r2_url = ""
+    let sql_url = ""
     let pol = policy.SandboxPolicy.default_strict()
     let secrets = Vec.new<petard.SecretHeader>()
 
@@ -386,6 +388,14 @@ priv fn cmd_daemon(args: [str]) -> i32 needs {
         } else if a == "--kv-backend" && i + 1u64 < args.len() {
             kv_url = args[i + 1u64]
             pol.allow_kv = true
+            i = i + 2u64
+        } else if a == "--r2-backend" && i + 1u64 < args.len() {
+            r2_url = args[i + 1u64]
+            pol.allow_r2 = true
+            i = i + 2u64
+        } else if a == "--sql-backend" && i + 1u64 < args.len() {
+            sql_url = args[i + 1u64]
+            pol.allow_sql = true
             i = i + 2u64
         } else if a == "--bind" && i + 1u64 < args.len() {
             bind = args[i + 1u64]
@@ -468,6 +478,8 @@ priv fn cmd_daemon(args: [str]) -> i32 needs {
         config.worker_id = worker_id
         config.pool_workers = if pool_workers > 1u64 { pool_workers } else { config.workers }
         if kv_override is .Some(bcfg) { config.kv_backend = .Some(move bcfg) }
+        if r2_url != "" { config.r2_backend = r2_url.clone() }
+        if sql_url != "" { config.sql_backend = sql_url.clone() }
         for sec in move secrets { config.secrets.push(move sec) }
 
         if config.workers > 1u64 {
@@ -517,6 +529,8 @@ priv fn cmd_daemon(args: [str]) -> i32 needs {
         wasm_guest_path: wasm_guest.clone()
         pol: move pol
         kv_backend: move kv_override
+        r2_backend: r2_url.clone()
+        sql_backend: sql_url.clone()
         secrets: move secrets
         apps: Vec.new<daemon.AppSpec>()
     }

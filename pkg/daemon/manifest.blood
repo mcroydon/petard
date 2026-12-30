@@ -59,6 +59,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
     let unix_path = ""
     let workers: u64 = 1u64
     let kv_url = ""
+    let r2_url = ""
+    let sql_url = ""
     let lua_guest = "target/guests/lua_guest.bin"
     let wasm_guest = "target/guests/wasm_guest.bin"
     let default_timeout_ms: u64 = 250u64
@@ -145,6 +147,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
                     if v > 0u64 && v <= 65535u64 { port = v.to_u16() }
                 }
             } else if key == "kv_backend" { kv_url = val }
+            else if key == "r2_backend" { r2_url = val }
+            else if key == "sql_backend" { sql_url = val }
             else if key == "lua_guest" { lua_guest = val }
             else if key == "wasm_guest" { wasm_guest = val }
             else if key == "timeout_ms" {
@@ -232,6 +236,8 @@ pub fn parse_manifest(text: str) -> Config fails { ManifestError } {
         wasm_guest_path: wasm_guest
         pol: policy.SandboxPolicy.default_strict()
         kv_backend: move kv_backend
+        r2_backend: r2_url
+        sql_backend: sql_url
         secrets: move secrets
         apps: move apps
     }

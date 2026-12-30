@@ -40,6 +40,9 @@
 - [x] **Expanded Lua Stdlib (`guests/runtimes/lua_guest.c`):** Full Lua tables (`{ ... }`, `t.k`, `t[k]`, `#t`), `string.*`, `table.*`, `math.*`, native `json.encode` / `json.decode`, `type`, `random_hex`, and `break`
 - [x] **Dirty-Page Incremental Snapshot Restore (`pkg/hv/c/petard_hv_macos.c` + `petard_hv_linux.c`):** Linux `KVM_MEM_LOG_DIRTY_PAGES` + `KVM_GET_DIRTY_LOG` and Apple Silicon HVF stage-2 write-protect dirty bitmaps with coalesced `hv_vm_protect` — cutting `hello.bin` warm restore+run P50 from **23.5 µs → 9.0 µs** (**103,000+ runs/sec**) with **97–98.75% of RAM untouched** (`hv.DirtyStats` + `DirectRuntime.dirty_stats`)
 
+## v0.3.8 — Distributed Daemon `--r2-backend` & `--sql-backend` Parity ✅ (Current)
+- [x] **Remote `b4` R2 & `bloodrow` SQL HTTP backends in `petard daemon` (`--r2-backend`, `--sql-backend` / manifest `r2_backend`, `sql_backend`):** Standalone multi-process `petard daemon` workers now route `r2_get`/`r2_put`/`r2_del` and `sql_query` microVM hostcalls over HTTP to distributed `b4` and `bloodrow` tiers (`Sandbox.run_with_remote_storage`), matching single-binary `DirectRuntime` parity
+
 ## Backlog
 - [ ] **Independent threat-model & hypervisor boundary audit**
 
