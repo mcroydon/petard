@@ -218,19 +218,38 @@ priv fn remote_http_call(req: RemoteHttpReq, body: [u8]) -> Option<(u16, Vec<u8>
     if !ok_s { return .None }
 
     let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let hend_opt: Option<u64> = .None
+    let clen: u64 = 0u64
+    let has_cl = false
     while rx.len() < 4_194_304u64 {
         let n = try { std.sys.Net.recv_upto(fd, mut rx, 16384u64)? } catch { std.sys.IoError { .. } => 0u64 }
         if n == 0u64 { break }
+        if hend_opt is .None {
+            let found = find_header_end(rx.view_of())
+            if found is .Some(h) {
+                hend_opt = .Some(h)
+                let hblk = rx.view_of()[0u64..h]
+                let hlow = std.text.from_utf8_lossy(hblk)
+                if hlow.contains("Content-Length:") || hlow.contains("content-length:") {
+                    has_cl = true
+                    clen = parse_content_length(hblk)
+                }
+            }
+        }
+        if hend_opt is .Some(h) {
+            if has_cl && rx.len() >= h + clen { break }
+        }
     }
     let v = rx.view_of()
-    let .Some(hend) = find_header_end(v) else { return .None }
+    let .Some(hend) = hend_opt else { return .None }
     let hstr = std.text.from_utf8_lossy(v[0u64..hend])
     let lines = hstr.split("\r\n")
     let parts = if !lines.is_empty() { lines[0u64].split(" ") } else { [] }
     if parts.len() < 2u64 { return .None }
     let code = (try { std.num.parse_u64(parts[1u64])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }).to_u16()
-    let out = Vec.with_capacity<u8>(v.len() - hend)
-    for i in hend..v.len() { out.push(v[i]) }
+    let body_end = if has_cl && hend + clen < v.len() { hend + clen } else { v.len() }
+    let out = Vec.with_capacity<u8>(body_end - hend)
+    for i in hend..body_end { out.push(v[i]) }
     .Some((code, move out))
 }
 
