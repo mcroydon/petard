@@ -265,7 +265,7 @@ priv fn bytes_to_str(data: [u8]) -> str {
 priv fn contains_crlf(data: [u8]) -> bool {
     for i in 0u64..data.len() {
         let c = data[i]
-        if c == 13u8 || c == 10u8 || c == 0u8 { return true }
+        if c == 13u8 || c == 10u8 || c == 0u8 || c == 32u8 || c == 9u8 { return true }
     }
     false
 }

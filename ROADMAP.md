@@ -43,8 +43,10 @@
 ## v0.3.8 — Distributed Daemon `--r2-backend` & `--sql-backend` Parity ✅ (Current)
 - [x] **Remote `b4` R2 & `bloodrow` SQL HTTP backends in `petard daemon` (`--r2-backend`, `--sql-backend` / manifest `r2_backend`, `sql_backend`):** Standalone multi-process `petard daemon` workers now route `r2_get`/`r2_put`/`r2_del` and `sql_query` microVM hostcalls over HTTP to distributed `b4` and `bloodrow` tiers (`Sandbox.run_with_remote_storage`), matching single-binary `DirectRuntime` parity
 
-## Backlog
-- [ ] **Independent threat-model & hypervisor boundary audit**
+## v0.3.10 — Pre-Internet Security & Hypervisor Boundary Audit ✅ (Current)
+- [x] **Threat model & hypervisor boundary audit ([`SECURITY.md`](./SECURITY.md)):** Full line-by-line review of the C hypervisor shims (`petard_hv_macos.c`, `petard_hv_linux.c`, `petard_shm.c`), Blood hostcall dispatcher (`pkg/petard/petard.blood`), WASI/Wasm interpreter (`wasm_guest.c`), and Lua runtime (`lua_guest.c`)
+- [x] **SHM IPC & GPA boundary hardening:** Cached host-private `slot_cap` in `petard_shm_t` (eliminating `MAP_SHARED` TOCTOU OOB `memcpy`), `O_NOFOLLOW` + regular-file + NUL-byte rejection, `-EPROTO` on forged lengths, `gpa + size` 64-bit wraparound guard before overlap checks on HVF & KVM, and whitespace rejection in host HTTP fetch URLs
+- [x] **Wasm/WASI & Lua interpreter hardening:** Strict bounds checks on Wasm module sections/types/locals/globals/blocks, `memory.grow` wraparound fix, `INT_MIN / -1` trap guards, WASI `iovs_len <= 1024` & `random_get` cap + error propagation, Lua `random_hex` stack-leak fix, recursion/nesting/string-size/step-gas bounds, and a live 11-probe adversarial red-team suite (`tools/conformance/redteam_probe.py`) in CI
 
 ## Explicit Non-Goals
 - **Not a Docker / full-Linux container runtime:** `petard` intentionally avoids booting guest Linux kernels, OCI rootfs layers, `virtio-net`/TAP bridges, or POSIX syscall emulation to keep its trusted computing base tiny (7 hypercalls) and latency sub-millisecond. Any Docker-like full-OS container orchestration belongs in a separate layer built on top.

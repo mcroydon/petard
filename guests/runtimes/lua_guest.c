@@ -334,6 +334,8 @@ static uint32_t g_nfuncs = 0;
 static int g_depth = 0;
 static int g_returning = 0;
 static int g_breaking = 0;
+static uint32_t g_eval_depth = 0;
+static uint32_t g_steps = 0;
 static Val g_ret_val;
 static uint64_t g_prng_state = 0x9E3779B97F4A7C15ULL;
 
@@ -354,7 +356,7 @@ typedef struct {
 } JBuf;
 
 static void jb_append(JBuf *jb, const char *s, uint32_t n) {
-    if (jb->len + n > jb->cap) return;
+    if (n > jb->cap - jb->len) return;
     for (uint32_t i = 0; i < n; i++) jb->buf[jb->len++] = s[i];
 }
 static void jb_ch(JBuf *jb, char c) {
@@ -550,9 +552,8 @@ static void out_append(const char *s, uint32_t n) {
         g_out_cap = 65536;
         g_out_buf = (char *)halloc(g_out_cap);
     }
-    if (g_out_len + n > g_out_cap) {
-        n = (g_out_cap > g_out_len) ? (g_out_cap - g_out_len) : 0;
-    }
+    uint32_t avail = (g_out_cap > g_out_len) ? (g_out_cap - g_out_len) : 0;
+    if (n > avail) n = avail;
     for (uint32_t i = 0; i < n; i++) g_out_buf[g_out_len + i] = s[i];
     g_out_len += n;
 }
@@ -563,8 +564,9 @@ static void resp_add_header(const char *name, uint32_t nlen, const char *val, ui
         g_resp_hdrs_cap = 8192;
         g_resp_hdrs = (char *)halloc(g_resp_hdrs_cap);
     }
-    uint32_t need = 2 + nlen + 2 + vlen + 1;
-    if (g_resp_hdrs_len + need > g_resp_hdrs_cap) return;
+    if (nlen > 4096u || vlen > 4096u) return;
+    uint32_t need = 5u + nlen + vlen;
+    if (need > g_resp_hdrs_cap - g_resp_hdrs_len) return;
     g_resp_hdrs[g_resp_hdrs_len++] = 'H';
     g_resp_hdrs[g_resp_hdrs_len++] = ':';
     for (uint32_t i = 0; i < nlen; i++) g_resp_hdrs[g_resp_hdrs_len++] = name[i];
@@ -869,7 +871,9 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
         if (nbytes < 1) nbytes = 1;
         if (nbytes > 256) nbytes = 256;
         uint8_t raw[256];
-        petard_host_call(PETARD_FN_RANDOM_BYTES, 0, 0, raw, (uint64_t)nbytes);
+        for (int64_t i = 0; i < nbytes; i++) raw[i] = 0;
+        uint64_t got_r = petard_host_call(PETARD_FN_RANDOM_BYTES, 0, 0, raw, (uint64_t)nbytes).r0;
+        if (got_r != (uint64_t)nbytes) return v_nil();
         static const char hex[] = "0123456789abcdef";
         char *out = (char *)halloc((uint64_t)nbytes * 2u + 1u);
         for (int64_t i = 0; i < nbytes; i++) {
@@ -1080,6 +1084,7 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
     /* --- math.* stdlib --- */
     if (s_eq(name, nlen, "math.abs") && nargs >= 1) {
         int64_t x = args[0].num;
+        if (x == (-9223372036854775807LL - 1LL)) return v_num(x);
         return v_num(x < 0 ? -x : x);
     }
     if (s_eq(name, nlen, "math.floor") && nargs >= 1) return v_num(args[0].num);
@@ -1112,6 +1117,7 @@ static Val call_func(const char *name, uint32_t nlen, Val *args, uint32_t nargs)
     }
     for (uint32_t i = 0; i < g_nfuncs; i++) {
         if (s_eq2(g_funcs[i].name, g_funcs[i].nlen, name, nlen)) {
+            if (g_depth >= 24u) petard_abort(9, "lua: recursion limit", 20);
             Func *f = &g_funcs[i];
             uint32_t saved_pos = g_pos;
             int saved_ret = g_returning;
@@ -1240,8 +1246,13 @@ static Val eval_mul(void) {
         int op = next_tok().kind;
         Val r = eval_unary();
         if (op == TK_STAR) l = v_num(l.num * r.num);
-        else if (op == TK_SLASH) l = v_num(r.num != 0 ? (l.num / r.num) : 0);
-        else l = v_num(r.num != 0 ? (l.num % r.num) : 0);
+        else if (op == TK_SLASH) {
+            if (r.num == 0 || (l.num == (-9223372036854775807LL - 1LL) && r.num == -1)) l = v_num(0);
+            else l = v_num(l.num / r.num);
+        } else {
+            if (r.num == 0 || (l.num == (-9223372036854775807LL - 1LL) && r.num == -1)) l = v_num(0);
+            else l = v_num(l.num % r.num);
+        }
     }
     return l;
 }
@@ -1255,6 +1266,9 @@ static Val eval_add(void) {
         else if (op == TK_MINUS) l = v_num(l.num - r.num);
         else {
             Val ls = to_str_val(l), rs = to_str_val(r);
+            if (ls.slen > 65536u || rs.slen > 65536u - ls.slen) {
+                petard_abort(10, "lua: string too large", 21);
+            }
             char *buf = (char *)halloc(ls.slen + rs.slen + 1);
             for (uint32_t i = 0; i < ls.slen; i++) buf[i] = ls.str[i];
             for (uint32_t i = 0; i < rs.slen; i++) buf[ls.slen + i] = rs.str[i];
@@ -1297,15 +1311,20 @@ static Val eval_and(void) {
 }
 
 static Val eval_expr(void) {
+    if (g_eval_depth >= 64u) petard_abort(9, "lua: expr nesting limit", 23);
+    if (++g_steps > 500000u) petard_abort(11, "lua: step limit exceeded", 24);
+    g_eval_depth++;
     Val l = eval_and();
     while (match(TK_OR)) {
         Val r = eval_and();
         l = is_truthy(l) ? l : r;
     }
+    g_eval_depth--;
     return l;
 }
 
 static void exec_stmt(void) {
+    if (++g_steps > 500000u) petard_abort(11, "lua: step limit exceeded", 24);
     if (match(TK_SEMI)) return;
     if (match(TK_LOCAL)) {
         Tok id = next_tok();
@@ -1408,7 +1427,8 @@ static void exec_stmt(void) {
         uint32_t body_pos = g_pos;
         g_depth++;
         int64_t cur = start;
-        while ((step > 0 && cur <= stop) || (step < 0 && cur >= stop)) {
+        while (step != 0 && ((step > 0 && cur <= stop) || (step < 0 && cur >= stop))) {
+            if (++g_steps > 500000u) petard_abort(11, "lua: step limit exceeded", 24);
             set_var(id.text, id.len, v_num(cur), 1);
             g_pos = body_pos;
             exec_block(TK_END, TK_EOF, TK_EOF);

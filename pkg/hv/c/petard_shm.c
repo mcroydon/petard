@@ -52,6 +52,7 @@ typedef struct {
 typedef struct {
     int fd;
     size_t map_size;
+    uint32_t slot_cap; /* Private host copy — never trust hdr->slot_cap after open */
     uint8_t *base;
     petard_shm_hdr_t *hdr;
     uint8_t *req_buf;
@@ -73,6 +74,7 @@ static uint64_t mono_ns(void) {
 
 uint64_t petard_hv_shm_create(const uint8_t *path, size_t path_len, uint64_t slot_cap) {
     if (!path || path_len == 0 || path_len >= 255) return 0;
+    if (memchr(path, '\0', path_len) != NULL) return 0;
     if (slot_cap < PETARD_SHM_MIN_CAP) slot_cap = PETARD_SHM_MIN_CAP;
     if (slot_cap > PETARD_SHM_MAX_CAP) slot_cap = PETARD_SHM_MAX_CAP;
 
@@ -80,7 +82,7 @@ uint64_t petard_hv_shm_create(const uint8_t *path, size_t path_len, uint64_t slo
     memcpy(pbuf, path, path_len);
     pbuf[path_len] = '\0';
 
-    int fd = open(pbuf, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(pbuf, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return 0;
 
     size_t total = (size_t)PETARD_SHM_HDR_SZ + (size_t)slot_cap * 2u;
@@ -115,10 +117,11 @@ uint64_t petard_hv_shm_create(const uint8_t *path, size_t path_len, uint64_t slo
     }
     ch->fd = fd;
     ch->map_size = total;
+    ch->slot_cap = (uint32_t)slot_cap;
     ch->base = (uint8_t *)mem;
     ch->hdr = hdr;
     ch->req_buf = ch->base + PETARD_SHM_HDR_SZ;
-    ch->resp_buf = ch->req_buf + slot_cap;
+    ch->resp_buf = ch->req_buf + ch->slot_cap;
     ch->last_seq = 0;
     memcpy(ch->path, pbuf, path_len + 1);
     return (uint64_t)(uintptr_t)ch;
@@ -126,15 +129,17 @@ uint64_t petard_hv_shm_create(const uint8_t *path, size_t path_len, uint64_t slo
 
 uint64_t petard_hv_shm_open(const uint8_t *path, size_t path_len) {
     if (!path || path_len == 0 || path_len >= 255) return 0;
+    if (memchr(path, '\0', path_len) != NULL) return 0;
     char pbuf[256];
     memcpy(pbuf, path, path_len);
     pbuf[path_len] = '\0';
 
-    int fd = open(pbuf, O_RDWR | O_CLOEXEC);
+    int fd = open(pbuf, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return 0;
 
     struct stat st;
-    if (fstat(fd, &st) < 0 || (size_t)st.st_size < PETARD_SHM_HDR_SZ + PETARD_SHM_MIN_CAP * 2u) {
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        (size_t)st.st_size < PETARD_SHM_HDR_SZ + PETARD_SHM_MIN_CAP * 2u) {
         close(fd);
         return 0;
     }
@@ -146,8 +151,10 @@ uint64_t petard_hv_shm_open(const uint8_t *path, size_t path_len) {
     }
 
     petard_shm_hdr_t *hdr = (petard_shm_hdr_t *)mem;
+    uint32_t cap = hdr->slot_cap;
     if (hdr->magic != PETARD_SHM_MAGIC || hdr->version != PETARD_SHM_VERSION ||
-        (size_t)PETARD_SHM_HDR_SZ + (size_t)hdr->slot_cap * 2u > total) {
+        cap < PETARD_SHM_MIN_CAP || cap > PETARD_SHM_MAX_CAP ||
+        (size_t)PETARD_SHM_HDR_SZ + (size_t)cap * 2u > total) {
         munmap(mem, total);
         close(fd);
         return 0;
@@ -161,10 +168,11 @@ uint64_t petard_hv_shm_open(const uint8_t *path, size_t path_len) {
     }
     ch->fd = fd;
     ch->map_size = total;
+    ch->slot_cap = cap;
     ch->base = (uint8_t *)mem;
     ch->hdr = hdr;
     ch->req_buf = ch->base + PETARD_SHM_HDR_SZ;
-    ch->resp_buf = ch->req_buf + hdr->slot_cap;
+    ch->resp_buf = ch->req_buf + cap;
     ch->last_seq = atomic_load_explicit(&hdr->resp_seq, memory_order_acquire);
     memcpy(ch->path, pbuf, path_len + 1);
     return (uint64_t)(uintptr_t)ch;
@@ -190,7 +198,7 @@ int32_t petard_hv_shm_submit(uint64_t handle, const uint8_t *req, size_t req_len
     if (!handle) return -EINVAL;
     petard_shm_t *ch = (petard_shm_t *)(uintptr_t)handle;
     if (atomic_load_explicit(&ch->hdr->closed, memory_order_acquire) != 0u) return -EPIPE;
-    if (req_len > (size_t)ch->hdr->slot_cap) return -EMSGSIZE;
+    if (req_len > (size_t)ch->slot_cap) return -EMSGSIZE;
     if (req_len > 0 && !req) return -EINVAL;
 
     if (req_len > 0) memcpy(ch->req_buf, req, req_len);
@@ -211,7 +219,7 @@ int32_t petard_hv_shm_try_collect(uint64_t handle, uint8_t *dst, size_t dst_cap,
         return 0; /* Still in flight */
     }
     uint32_t rlen = ch->hdr->resp_len;
-    if (rlen > ch->hdr->slot_cap) rlen = ch->hdr->slot_cap;
+    if (rlen > ch->slot_cap) return -EPROTO;
     if (rlen > dst_cap) return -ENOSPC;
     if (rlen > 0 && dst) memcpy(dst, ch->resp_buf, rlen);
     *out_len = rlen;
@@ -251,7 +259,7 @@ int32_t petard_hv_shm_poll_req(uint64_t handle, uint8_t *dst, size_t dst_cap, ui
         uint64_t qseq = atomic_load_explicit(&ch->hdr->req_seq, memory_order_acquire);
         if (qseq > ch->last_seq) {
             uint32_t qlen = ch->hdr->req_len;
-            if (qlen > ch->hdr->slot_cap) qlen = ch->hdr->slot_cap;
+            if (qlen > ch->slot_cap) return -EPROTO;
             if (qlen > dst_cap) return -ENOSPC;
             if (qlen > 0 && dst) memcpy(dst, ch->req_buf, qlen);
             *out_len = qlen;
@@ -275,7 +283,7 @@ int32_t petard_hv_shm_poll_req(uint64_t handle, uint8_t *dst, size_t dst_cap, ui
 int32_t petard_hv_shm_reply(uint64_t handle, const uint8_t *resp, size_t resp_len, uint32_t status) {
     if (!handle) return -EINVAL;
     petard_shm_t *ch = (petard_shm_t *)(uintptr_t)handle;
-    if (resp_len > (size_t)ch->hdr->slot_cap) return -EMSGSIZE;
+    if (resp_len > (size_t)ch->slot_cap) return -EMSGSIZE;
     if (resp_len > 0 && !resp) return -EINVAL;
 
     if (resp_len > 0) memcpy(ch->resp_buf, resp, resp_len);

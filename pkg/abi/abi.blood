@@ -1,7 +1,7 @@
 /// Petard Guest/Host Hypercall ABI, canonical memory layout constants, and VM exit reasons.
 namespace abi
 
-pub const PETARD_VERSION: str = "0.3.9"
+pub const PETARD_VERSION: str = "0.3.10"
 pub const ABI_VERSION: u32 = 1u32
 pub const HYPERCALL_IMM: u16 = 0x051Bu16
 

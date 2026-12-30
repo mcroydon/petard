@@ -172,9 +172,8 @@ static void out_append(const uint8_t *s, uint32_t n) {
         g_out_cap = 131072;
         g_out_buf = (uint8_t *)halloc(g_out_cap);
     }
-    if (g_out_len + n > g_out_cap) {
-        n = (g_out_cap > g_out_len) ? (g_out_cap - g_out_len) : 0;
-    }
+    uint32_t avail = (g_out_cap > g_out_len) ? (g_out_cap - g_out_len) : 0;
+    if (n > avail) n = avail;
     for (uint32_t i = 0; i < n; i++) g_out_buf[g_out_len + i] = s[i];
     g_out_len += n;
 }
@@ -185,8 +184,9 @@ static void resp_add_header(const uint8_t *name, uint32_t nlen, const uint8_t *v
         g_resp_hdrs_cap = 8192;
         g_resp_hdrs = (uint8_t *)halloc(g_resp_hdrs_cap);
     }
-    uint32_t need = 2 + nlen + 2 + vlen + 1;
-    if (g_resp_hdrs_len + need > g_resp_hdrs_cap) return;
+    if (nlen > 4096u || vlen > 4096u) return;
+    uint32_t need = 5u + nlen + vlen;
+    if (need > g_resp_hdrs_cap - g_resp_hdrs_len) return;
     g_resp_hdrs[g_resp_hdrs_len++] = 'H';
     g_resp_hdrs[g_resp_hdrs_len++] = ':';
     for (uint32_t i = 0; i < nlen; i++) g_resp_hdrs[g_resp_hdrs_len++] = name[i];
@@ -420,6 +420,7 @@ typedef struct {
 
 static JCacheEntry g_jcache[512];
 static uint32_t g_call_depth = 0;
+static uint32_t g_steps = 0;
 
 static uint32_t find_matching_end_cached(const uint8_t *c, uint32_t len, uint32_t pc, uint32_t *out_else) {
     const uint8_t *k = c + pc;
@@ -658,6 +659,8 @@ static void exec_func(uint32_t fidx) {
             uint32_t fd = (uint32_t)pop();
             if (fd != 1 && fd != 2) {
                 push(WASI_EBADF);
+            } else if (iovs_len > 1024u) {
+                push(WASI_EINVAL);
             } else if (nwritten_ptr > g_mem_size || 4u > g_mem_size - nwritten_ptr ||
                        (uint64_t)iovs + (uint64_t)iovs_len * 8ULL > (uint64_t)g_mem_size) {
                 push(WASI_EFAULT);
@@ -667,7 +670,10 @@ static void exec_func(uint32_t fidx) {
                 for (uint32_t i = 0; i < iovs_len; i++) {
                     uint32_t bptr = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL);
                     uint32_t blen = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL + 4ULL);
-                    if (bptr > g_mem_size || blen > g_mem_size - bptr) { fault = 1; break; }
+                    if (bptr > g_mem_size || blen > g_mem_size - bptr || blen > 0xFFFFFFFFu - total) {
+                        fault = 1;
+                        break;
+                    }
                     if (blen > 0) {
                         if (fd == 1) out_append(g_mem + bptr, blen);
                         else petard_log(g_mem + bptr, blen);
@@ -684,6 +690,8 @@ static void exec_func(uint32_t fidx) {
             uint32_t fd = (uint32_t)pop();
             if (fd != 0) {
                 push(WASI_EBADF);
+            } else if (iovs_len > 1024u) {
+                push(WASI_EINVAL);
             } else if (nread_ptr > g_mem_size || 4u > g_mem_size - nread_ptr ||
                        (uint64_t)iovs + (uint64_t)iovs_len * 8ULL > (uint64_t)g_mem_size) {
                 push(WASI_EFAULT);
@@ -693,7 +701,10 @@ static void exec_func(uint32_t fidx) {
                 for (uint32_t i = 0; i < iovs_len; i++) {
                     uint32_t bptr = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL);
                     uint32_t blen = load_u32((uint64_t)iovs + (uint64_t)i * 8ULL + 4ULL);
-                    if (bptr > g_mem_size || blen > g_mem_size - bptr) { fault = 1; break; }
+                    if (bptr > g_mem_size || blen > g_mem_size - bptr || blen > 0xFFFFFFFFu - total) {
+                        fault = 1;
+                        break;
+                    }
                     uint32_t avail = (g_req_body_len > g_stdin_pos) ? (g_req_body_len - g_stdin_pos) : 0;
                     uint32_t n = (blen < avail) ? blen : avail;
                     for (uint32_t k = 0; k < n; k++) g_mem[bptr + k] = g_req_body[g_stdin_pos + k];
@@ -728,17 +739,21 @@ static void exec_func(uint32_t fidx) {
         } else if (kind == IMP_WASI_RANDOM_GET) {
             uint32_t blen = (uint32_t)pop();
             uint32_t bptr = (uint32_t)pop();
-            if (bptr > g_mem_size || blen > g_mem_size - bptr) {
+            if (blen > 65536u) {
+                push(WASI_EINVAL);
+            } else if (bptr > g_mem_size || blen > g_mem_size - bptr) {
                 push(WASI_EFAULT);
             } else {
                 uint32_t off = 0;
+                int err = 0;
                 while (off < blen) {
                     uint32_t chunk = blen - off;
                     if (chunk > 4096u) chunk = 4096u;
-                    petard_host_call(PETARD_FN_RANDOM_BYTES, 0, 0, g_mem + bptr + off, chunk);
+                    uint64_t got_r = petard_host_call(PETARD_FN_RANDOM_BYTES, 0, 0, g_mem + bptr + off, chunk).r0;
+                    if (got_r != (uint64_t)chunk) { err = 1; break; }
                     off += chunk;
                 }
-                push(WASI_ESUCCESS);
+                push(err ? WASI_ENOSYS : WASI_ESUCCESS);
             }
         } else if (kind == IMP_WASI_ENVIRON_SIZES_GET) {
             uint32_t bsz_ptr = (uint32_t)pop();
@@ -847,11 +862,14 @@ static void exec_func(uint32_t fidx) {
     if (g_call_depth >= 64) petard_abort(3, "wasm: call stack overflow", 25);
     g_call_depth++;
     WFunc *f = &g_funcs[local_idx];
+    if (f->type_idx >= g_ntypes) petard_abort(5, "wasm: bad type idx", 18);
     WType *wt = &g_types[f->type_idx];
 
     int64_t locals[256];
+    if (wt->nparams > 256u || f->nlocals > 256u - wt->nparams) {
+        petard_abort(5, "wasm: too many locals", 21);
+    }
     uint32_t total_locs = wt->nparams + f->nlocals;
-    if (total_locs > 256) total_locs = 256;
     for (uint32_t i = 0; i < total_locs; i++) locals[i] = 0;
     for (int i = (int)wt->nparams - 1; i >= 0; i--) locals[i] = pop();
 
@@ -864,6 +882,7 @@ static void exec_func(uint32_t fidx) {
     blocks[bp++] = (Block){ 0, 0, len, 0, (int)wt->nresults, g_sp };
 
     while (pc < len) {
+        if (++g_steps > 20000000u) petard_abort(12, "wasm: step limit exceeded", 25);
         uint8_t op = c[pc++];
         switch (op) {
             case 0x00: petard_abort(6, "wasm: unreachable", 17);
@@ -872,7 +891,12 @@ static void exec_func(uint32_t fidx) {
             case 0x03:
             case 0x04: {
                 int64_t bt = read_i64_leb(c, len, &pc);
-                int arity = (bt == -64 || bt == 0x40) ? 0 : (bt < 0 ? 1 : (int)g_types[bt].nresults);
+                int arity = 0;
+                if (bt == -64 || bt == 0x40) arity = 0;
+                else if (bt < 0) arity = 1;
+                else if ((uint64_t)bt < (uint64_t)g_ntypes) arity = (int)g_types[bt].nresults;
+                else petard_abort(5, "wasm: bad block type", 20);
+                if (bp >= 64) petard_abort(3, "wasm: block stack overflow", 26);
                 uint32_t else_pc = 0;
                 uint32_t end_pc = find_matching_end_cached(c, len, pc, &else_pc);
                 if (op == 0x04) {
@@ -966,11 +990,11 @@ static void exec_func(uint32_t fidx) {
                 push(cond ? v1 : v2);
                 break;
             }
-            case 0x20: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); push(locals[i]); break; }
-            case 0x21: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); locals[i] = pop(); break; }
-            case 0x22: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); locals[i] = g_stack[g_sp - 1]; break; }
-            case 0x23: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); push(g_globals[i]); break; }
-            case 0x24: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); g_globals[i] = pop(); break; }
+            case 0x20: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); if (i >= total_locs) petard_abort(5, "wasm: bad local idx", 19); push(locals[i]); break; }
+            case 0x21: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); if (i >= total_locs) petard_abort(5, "wasm: bad local idx", 19); locals[i] = pop(); break; }
+            case 0x22: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); if (i >= total_locs) petard_abort(5, "wasm: bad local idx", 19); if (g_sp <= 0) petard_abort(4, "wasm: stack underflow", 21); locals[i] = g_stack[g_sp - 1]; break; }
+            case 0x23: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); if (i >= g_nglobals) petard_abort(5, "wasm: bad global idx", 20); push(g_globals[i]); break; }
+            case 0x24: { uint32_t i = (uint32_t)read_u32_leb(c, len, &pc); if (i >= g_nglobals) petard_abort(5, "wasm: bad global idx", 20); g_globals[i] = pop(); break; }
             /* Loads (64-bit effective address prevents 32-bit base+offset wraparound!) */
             case 0x28: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)(int32_t)load_u32((uint64_t)(uint32_t)pop() + off)); break; }
             case 0x29: { (void)read_u32_leb(c, len, &pc); uint64_t off = read_u32_leb(c, len, &pc); push((int64_t)load_u64((uint64_t)(uint32_t)pop() + off)); break; }
@@ -1000,7 +1024,7 @@ static void exec_func(uint32_t fidx) {
             case 0x40: {
                 (void)read_u32_leb(c, len, &pc);
                 uint32_t delta = (uint32_t)pop();
-                if (g_mem_pages + delta <= g_mem_max_pages) {
+                if (delta <= g_mem_max_pages - g_mem_pages) {
                     uint32_t old = g_mem_pages;
                     g_mem_pages += delta;
                     g_mem_size = g_mem_pages * 65536u;
@@ -1012,8 +1036,8 @@ static void exec_func(uint32_t fidx) {
             }
             case 0x41: push((int64_t)(int32_t)read_i64_leb(c, len, &pc)); break;
             case 0x42: push(read_i64_leb(c, len, &pc)); break;
-            case 0x43: { uint32_t v = (uint32_t)c[pc] | ((uint32_t)c[pc+1]<<8) | ((uint32_t)c[pc+2]<<16) | ((uint32_t)c[pc+3]<<24); pc += 4; push((int64_t)(uint64_t)v); break; }
-            case 0x44: { uint64_t lo = (uint32_t)c[pc] | ((uint32_t)c[pc+1]<<8) | ((uint32_t)c[pc+2]<<16) | ((uint32_t)c[pc+3]<<24); uint64_t hi = (uint32_t)c[pc+4] | ((uint32_t)c[pc+5]<<8) | ((uint32_t)c[pc+6]<<16) | ((uint32_t)c[pc+7]<<24); pc += 8; push((int64_t)(lo | (hi << 32))); break; }
+            case 0x43: { if (pc + 4 > len) petard_abort(2, "wasm: eof f32", 13); uint32_t v = (uint32_t)c[pc] | ((uint32_t)c[pc+1]<<8) | ((uint32_t)c[pc+2]<<16) | ((uint32_t)c[pc+3]<<24); pc += 4; push((int64_t)(uint64_t)v); break; }
+            case 0x44: { if (pc + 8 > len) petard_abort(2, "wasm: eof f64", 13); uint64_t lo = (uint32_t)c[pc] | ((uint32_t)c[pc+1]<<8) | ((uint32_t)c[pc+2]<<16) | ((uint32_t)c[pc+3]<<24); uint64_t hi = (uint32_t)c[pc+4] | ((uint32_t)c[pc+5]<<8) | ((uint32_t)c[pc+6]<<16) | ((uint32_t)c[pc+7]<<24); pc += 8; push((int64_t)(lo | (hi << 32))); break; }
             /* i32 comparisons */
             case 0x45: push((int32_t)pop() == 0 ? 1 : 0); break;
             case 0x46: { int32_t b = (int32_t)pop(), a = (int32_t)pop(); push(a == b); break; }
@@ -1045,10 +1069,10 @@ static void exec_func(uint32_t fidx) {
             case 0x6a: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push((int64_t)(int32_t)(a + b)); break; }
             case 0x6b: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push((int64_t)(int32_t)(a - b)); break; }
             case 0x6c: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push((int64_t)(int32_t)(a * b)); break; }
-            case 0x6d: { int32_t b = (int32_t)pop(), a = (int32_t)pop(); push(b ? (int64_t)(a / b) : 0); break; }
-            case 0x6e: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push(b ? (int64_t)(int32_t)(a / b) : 0); break; }
-            case 0x6f: { int32_t b = (int32_t)pop(), a = (int32_t)pop(); push(b ? (int64_t)(a % b) : 0); break; }
-            case 0x70: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push(b ? (int64_t)(int32_t)(a % b) : 0); break; }
+            case 0x6d: { int32_t b = (int32_t)pop(), a = (int32_t)pop(); if (b == 0 || (a == (-2147483647 - 1) && b == -1)) petard_abort(6, "wasm: i32 div trap", 18); push((int64_t)(a / b)); break; }
+            case 0x6e: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); if (b == 0) petard_abort(6, "wasm: i32 div0", 14); push((int64_t)(int32_t)(a / b)); break; }
+            case 0x6f: { int32_t b = (int32_t)pop(), a = (int32_t)pop(); if (b == 0) petard_abort(6, "wasm: i32 rem0", 14); push((a == (-2147483647 - 1) && b == -1) ? 0 : (int64_t)(a % b)); break; }
+            case 0x70: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); if (b == 0) petard_abort(6, "wasm: i32 rem0", 14); push((int64_t)(int32_t)(a % b)); break; }
             case 0x71: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push((int64_t)(int32_t)(a & b)); break; }
             case 0x72: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push((int64_t)(int32_t)(a | b)); break; }
             case 0x73: { uint32_t b = (uint32_t)pop(), a = (uint32_t)pop(); push((int64_t)(int32_t)(a ^ b)); break; }
@@ -1064,10 +1088,10 @@ static void exec_func(uint32_t fidx) {
             case 0x7c: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push((int64_t)(a + b)); break; }
             case 0x7d: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push((int64_t)(a - b)); break; }
             case 0x7e: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push((int64_t)(a * b)); break; }
-            case 0x7f: { int64_t b = pop(), a = pop(); push(b ? (a / b) : 0); break; }
-            case 0x80: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push(b ? (int64_t)(a / b) : 0); break; }
-            case 0x81: { int64_t b = pop(), a = pop(); push(b ? (a % b) : 0); break; }
-            case 0x82: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push(b ? (int64_t)(a % b) : 0); break; }
+            case 0x7f: { int64_t b = pop(), a = pop(); if (b == 0 || (a == (-9223372036854775807LL - 1LL) && b == -1)) petard_abort(6, "wasm: i64 div trap", 18); push(a / b); break; }
+            case 0x80: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); if (b == 0) petard_abort(6, "wasm: i64 div0", 14); push((int64_t)(a / b)); break; }
+            case 0x81: { int64_t b = pop(), a = pop(); if (b == 0) petard_abort(6, "wasm: i64 rem0", 14); push((a == (-9223372036854775807LL - 1LL) && b == -1) ? 0 : (a % b)); break; }
+            case 0x82: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); if (b == 0) petard_abort(6, "wasm: i64 rem0", 14); push((int64_t)(a % b)); break; }
             case 0x83: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push((int64_t)(a & b)); break; }
             case 0x84: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push((int64_t)(a | b)); break; }
             case 0x85: { uint64_t b = (uint64_t)pop(), a = (uint64_t)pop(); push((int64_t)(a ^ b)); break; }
@@ -1420,11 +1444,11 @@ void petard_entry(const petard_boot_info_t *boot) {
     while (scan < len) {
         uint8_t sid = mod[scan++];
         uint32_t slen = (uint32_t)read_u32_leb(mod, len, &scan);
+        if (slen > len - scan) break;
         uint32_t send = scan + slen;
-        if (send > len) break;
         if (sid == 5) {
             uint32_t cnt = (uint32_t)read_u32_leb(mod, send, &scan);
-            if (cnt > 0) {
+            if (cnt > 0 && scan < send) {
                 (void)mod[scan++]; /* limits flags */
                 init_pages = (uint32_t)read_u32_leb(mod, send, &scan);
                 if (init_pages == 0) init_pages = 1;
@@ -1456,16 +1480,19 @@ void petard_entry(const petard_boot_info_t *boot) {
     while (pos < len) {
         uint8_t sec_id = mod[pos++];
         uint32_t sec_len = (uint32_t)read_u32_leb(mod, len, &pos);
+        if (sec_len > len - pos) petard_abort(12, "wasm: truncated section", 23);
         uint32_t sec_end = pos + sec_len;
-        if (sec_end > len) petard_abort(12, "wasm: truncated section", 23);
 
         if (sec_id == 1) { /* Type */
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             for (uint32_t i = 0; i < cnt && g_ntypes < 256; i++) {
+                if (pos >= sec_end) petard_abort(12, "wasm: truncated type", 20);
                 (void)mod[pos++]; /* 0x60 */
                 uint32_t np = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (np > sec_end - pos) petard_abort(12, "wasm: truncated type", 20);
                 pos += np;
                 uint32_t nr = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (nr > sec_end - pos) petard_abort(12, "wasm: truncated type", 20);
                 pos += nr;
                 g_types[g_ntypes++] = (WType){ np, nr };
             }
@@ -1473,12 +1500,16 @@ void petard_entry(const petard_boot_info_t *boot) {
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             for (uint32_t i = 0; i < cnt && g_nimports < 64; i++) {
                 uint32_t ml = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (ml > sec_end - pos) petard_abort(12, "wasm: truncated import", 22);
                 const uint8_t *mp = mod + pos; pos += ml;
                 uint32_t nl = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (nl > sec_end - pos) petard_abort(12, "wasm: truncated import", 22);
                 const uint8_t *np = mod + pos; pos += nl;
+                if (pos >= sec_end) petard_abort(12, "wasm: truncated import", 22);
                 uint8_t kind = mod[pos++];
                 if (kind == 0) {
                     uint32_t ti = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                    if (ti >= g_ntypes) petard_abort(5, "wasm: bad import type", 21);
                     int imp = IMP_NONE;
                     if (name_eq(mp, ml, "wasi_snapshot_preview1") || name_eq(mp, ml, "wasi_unstable")) {
                         if (name_eq(np, nl, "fd_write")) imp = IMP_WASI_FD_WRITE;
@@ -1524,11 +1555,14 @@ void petard_entry(const petard_boot_info_t *boot) {
         } else if (sec_id == 3) { /* Function */
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             for (uint32_t i = 0; i < cnt && g_nfuncs < 1024; i++) {
-                g_funcs[g_nfuncs++].type_idx = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                uint32_t ti = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (ti >= g_ntypes) petard_abort(5, "wasm: bad func type", 19);
+                g_funcs[g_nfuncs++].type_idx = ti;
             }
         } else if (sec_id == 6) { /* Global */
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             for (uint32_t i = 0; i < cnt && g_nglobals < 128; i++) {
+                if (pos + 3 > sec_end) petard_abort(12, "wasm: truncated global", 22);
                 pos += 2; /* valtype, mut */
                 uint8_t iop = mod[pos++];
                 int64_t val = 0;
@@ -1540,7 +1574,9 @@ void petard_entry(const petard_boot_info_t *boot) {
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             for (uint32_t i = 0; i < cnt; i++) {
                 uint32_t nl = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (nl > sec_end - pos) petard_abort(12, "wasm: truncated export", 22);
                 const uint8_t *np = mod + pos; pos += nl;
+                if (pos >= sec_end) petard_abort(12, "wasm: truncated export", 22);
                 uint8_t kind = mod[pos++];
                 uint32_t idx = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                 if (kind == 0) {
@@ -1576,11 +1612,15 @@ void petard_entry(const petard_boot_info_t *boot) {
             uint32_t cnt = (uint32_t)read_u32_leb(mod, sec_end, &pos);
             for (uint32_t i = 0; i < cnt && i < g_nfuncs; i++) {
                 uint32_t bsz = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (bsz > sec_end - pos) petard_abort(12, "wasm: truncated body", 20);
                 uint32_t bend = pos + bsz;
                 uint32_t lgroups = (uint32_t)read_u32_leb(mod, bend, &pos);
                 uint32_t tot_loc = 0;
                 for (uint32_t g = 0; g < lgroups; g++) {
-                    tot_loc += (uint32_t)read_u32_leb(mod, bend, &pos);
+                    uint32_t gcnt = (uint32_t)read_u32_leb(mod, bend, &pos);
+                    if (gcnt > 256u || tot_loc > 256u - gcnt) petard_abort(5, "wasm: too many locals", 21);
+                    tot_loc += gcnt;
+                    if (pos >= bend) petard_abort(12, "wasm: truncated locals", 22);
                     pos++; /* valtype */
                 }
                 g_funcs[i].nlocals = tot_loc;
@@ -1594,11 +1634,13 @@ void petard_entry(const petard_boot_info_t *boot) {
                 uint32_t flags = (uint32_t)read_u32_leb(mod, sec_end, &pos);
                 uint32_t off = 0;
                 if (flags == 0) {
+                    if (pos >= sec_end) petard_abort(12, "wasm: truncated data", 20);
                     uint8_t op = mod[pos++];
                     off = (op == 0x41) ? (uint32_t)read_i64_leb(mod, sec_end, &pos) : 0;
                     if (pos < sec_end && mod[pos] == 0x0b) pos++;
                 }
                 uint32_t dlen = (uint32_t)read_u32_leb(mod, sec_end, &pos);
+                if (dlen > sec_end - pos) petard_abort(12, "wasm: truncated data", 20);
                 if (flags == 0 && off <= g_mem_size && dlen <= g_mem_size - off) {
                     memcpy(g_mem + off, mod + pos, dlen);
                 }

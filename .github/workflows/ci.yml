@@ -73,6 +73,7 @@ jobs:
         run: |
           if ./target/petard check-hv; then
             python3 tools/conformance/security_probe.py
+            python3 tools/conformance/redteam_probe.py
             python3 tools/conformance/daemon_egress_probe.py
             python3 tools/conformance/runtimes_probe.py
             python3 tools/conformance/workers_stack_probe.py

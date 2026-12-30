@@ -273,11 +273,11 @@ print("kv=" .. kv_get("total"))
         f"out={d['output'].strip()!r} run={d['run_ns']/1e3:.1f}us",
     )
 
-    # 3. Hostile Lua infinite loop -> hardware watchdog timeout
+    # 3. Hostile Lua infinite loop -> deterministic step-gas abort or hardware watchdog timeout
     rc, d = run_cmd(["lua", "-e", "while true do end", "--timeout-ms", "60", "--json"])
     check(
         "lua:hostile_infloop_timeout",
-        rc != 0 and (not d["ok"]) and d["status"] == "timeout",
+        rc != 0 and (not d["ok"]) and (d["status"] == "timeout" or "step limit exceeded" in d["status"]),
         f"status={d['status']} run={d['run_ns']/1e6:.1f}ms",
     )
 

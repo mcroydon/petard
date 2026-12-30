@@ -393,6 +393,7 @@ int32_t petard_hv_map_region(uint64_t handle, uint64_t gpa, uint64_t size, uint3
 
     uint64_t ps = petard_hv_page_size();
     if ((gpa & (ps - 1)) != 0 || (size & (ps - 1)) != 0) return -EINVAL;
+    if (gpa + size < gpa) return -EINVAL;
     for (uint32_t i = 0; i < vm->num_regions; i++) {
         uint64_t a0 = vm->regions[i].gpa;
         uint64_t a1 = a0 + vm->regions[i].size;
