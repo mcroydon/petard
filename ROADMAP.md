@@ -36,8 +36,8 @@
 - [x] **Linux ARM64 `/dev/kvm` backend (`v0.3.5`):** Full `aarch64` `KVM_SET_ONE_REG`/`KVM_GET_ONE_REG` EL1h vCPU reset, hypercall/abort decoding, and snapshot save/restore for AWS Graviton / Ampere / ARM64 Linux hosts
 
 ## Backlog
-- [ ] Dirty-page incremental snapshot restore (`KVM_GET_DIRTY_LOG`)
-- [ ] **WASI Preview 1** support and expanded Lua stdlib (`table`, `string`, `math`, JSON)
+- [ ] **Dirty-page incremental snapshot restore:** `KVM_GET_DIRTY_LOG` on Linux and write-fault tracking on macOS HVF for 5–10× faster multi-MB Wasm restores
+- [ ] **WASI Preview 1** (`fd_write`, `clock_time_get`, `random_get`, `environ_get`, `args_get`, `proc_exit`) and expanded Lua stdlib (`table`, `string`, `math`, JSON encode/decode)
 - [ ] **Independent threat-model & hypervisor boundary audit**
 
 ## Explicit Non-Goals
