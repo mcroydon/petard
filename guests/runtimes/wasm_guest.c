@@ -312,6 +312,9 @@ static uint32_t g_nglobals = 0;
 
 static int64_t g_stack[4096];
 static int g_sp = 0;
+static int64_t g_locals_stack[4096];
+static uint32_t g_locals_top = 0;
+static uint8_t g_imp_req[4096];
 
 static void push(int64_t v) {
     if (g_sp >= 4096) petard_abort(3, "wasm: stack overflow", 20);
@@ -372,6 +375,8 @@ typedef struct {
     int arity;
     int sp;
 } Block;
+
+static Block g_blocks_frames[64][64];
 
 static uint32_t find_matching_end(const uint8_t *c, uint32_t len, uint32_t pc, uint32_t *out_else) {
     int depth = 1;
@@ -553,7 +558,7 @@ static void exec_func(uint32_t fidx) {
             if (kptr > g_mem_size || klen > g_mem_size - kptr || vptr > g_mem_size || vlen > g_mem_size - vptr || klen + vlen > 4092) {
                 push(-1);
             } else {
-                uint8_t req[4096];
+                uint8_t *req = g_imp_req;
                 req[0] = (uint8_t)(klen & 0xff);
                 req[1] = (uint8_t)((klen >> 8) & 0xff);
                 req[2] = (uint8_t)((klen >> 16) & 0xff);
@@ -569,7 +574,7 @@ static void exec_func(uint32_t fidx) {
             if (uptr > g_mem_size || ulen > g_mem_size - uptr || rptr > g_mem_size || rcap > g_mem_size - rptr || ulen > 1018) {
                 push(-1);
             } else {
-                uint8_t req[1024];
+                uint8_t *req = g_imp_req;
                 req[0] = 'G'; req[1] = 'E'; req[2] = 'T'; req[3] = ' ';
                 for (uint32_t i = 0; i < ulen; i++) req[4 + i] = g_mem[uptr + i];
                 req[4 + ulen] = '\n';
@@ -587,7 +592,7 @@ static void exec_func(uint32_t fidx) {
             if (bptr > g_mem_size || blen > g_mem_size - bptr || kptr > g_mem_size || klen > g_mem_size - kptr || vptr > g_mem_size || vcap > g_mem_size - vptr || blen + klen > 2044) {
                 push(-1);
             } else {
-                uint8_t req[2048];
+                uint8_t *req = g_imp_req;
                 req[0] = (uint8_t)(blen & 0xff);
                 req[1] = (uint8_t)((blen >> 8) & 0xff);
                 req[2] = (uint8_t)((blen >> 16) & 0xff);
@@ -604,7 +609,7 @@ static void exec_func(uint32_t fidx) {
             if (bptr > g_mem_size || blen > g_mem_size - bptr || kptr > g_mem_size || klen > g_mem_size - kptr || vptr > g_mem_size || vlen > g_mem_size - vptr || blen + klen + vlen > 4088) {
                 push(-1);
             } else {
-                uint8_t req[4096];
+                uint8_t *req = g_imp_req;
                 req[0] = (uint8_t)(blen & 0xff);
                 req[1] = (uint8_t)((blen >> 8) & 0xff);
                 req[2] = (uint8_t)((blen >> 16) & 0xff);
@@ -625,7 +630,7 @@ static void exec_func(uint32_t fidx) {
             if (bptr > g_mem_size || blen > g_mem_size - bptr || kptr > g_mem_size || klen > g_mem_size - kptr || blen + klen > 2044) {
                 push(-1);
             } else {
-                uint8_t req[2048];
+                uint8_t *req = g_imp_req;
                 req[0] = (uint8_t)(blen & 0xff);
                 req[1] = (uint8_t)((blen >> 8) & 0xff);
                 req[2] = (uint8_t)((blen >> 16) & 0xff);
@@ -642,7 +647,7 @@ static void exec_func(uint32_t fidx) {
             if (dptr > g_mem_size || dlen > g_mem_size - dptr || qptr > g_mem_size || qlen > g_mem_size - qptr || rptr > g_mem_size || rcap > g_mem_size - rptr || dlen + qlen > 4092) {
                 push(-1);
             } else {
-                uint8_t req[4096];
+                uint8_t *req = g_imp_req;
                 req[0] = (uint8_t)(dlen & 0xff);
                 req[1] = (uint8_t)((dlen >> 8) & 0xff);
                 req[2] = (uint8_t)((dlen >> 16) & 0xff);
@@ -860,20 +865,24 @@ static void exec_func(uint32_t fidx) {
     uint32_t local_idx = fidx - g_nimports;
     if (local_idx >= g_nfuncs) petard_abort(5, "wasm: bad func idx", 18);
     if (g_call_depth >= 64) petard_abort(3, "wasm: call stack overflow", 25);
+    int frame_idx = g_call_depth;
     g_call_depth++;
     WFunc *f = &g_funcs[local_idx];
     if (f->type_idx >= g_ntypes) petard_abort(5, "wasm: bad type idx", 18);
     WType *wt = &g_types[f->type_idx];
 
-    int64_t locals[256];
     if (wt->nparams > 256u || f->nlocals > 256u - wt->nparams) {
         petard_abort(5, "wasm: too many locals", 21);
     }
     uint32_t total_locs = wt->nparams + f->nlocals;
+    uint32_t saved_locals_top = g_locals_top;
+    if (total_locs > 4096u - g_locals_top) petard_abort(3, "wasm: locals stack overflow", 27);
+    int64_t *locals = &g_locals_stack[g_locals_top];
+    g_locals_top += total_locs;
     for (uint32_t i = 0; i < total_locs; i++) locals[i] = 0;
     for (int i = (int)wt->nparams - 1; i >= 0; i--) locals[i] = pop();
 
-    Block blocks[64];
+    Block *blocks = g_blocks_frames[frame_idx];
     int bp = 0;
     const uint8_t *c = f->code;
     uint32_t len = f->code_len;
@@ -922,7 +931,7 @@ static void exec_func(uint32_t fidx) {
             }
             case 0x0b: {
                 if (bp > 0) bp--;
-                if (bp == 0) { g_call_depth--; return; }
+                if (bp == 0) goto fn_done;
                 break;
             }
             case 0x0c:
@@ -945,7 +954,7 @@ static void exec_func(uint32_t fidx) {
                     if (op == 0x0d) take = ((int32_t)pop() != 0);
                 }
                 if (take) {
-                    if ((int)depth >= bp) { g_call_depth--; return; }
+                    if ((int)depth >= bp) goto fn_done;
                     int target = bp - 1 - (int)depth;
                     Block blk = blocks[target];
                     if (blk.kind == 1) {
@@ -957,7 +966,7 @@ static void exec_func(uint32_t fidx) {
                         bp = target;
                         g_sp = blk.sp;
                         if (blk.arity) push(rv);
-                        if (bp == 0) { g_call_depth--; return; }
+                        if (bp == 0) goto fn_done;
                         pc = blk.end_pc;
                     }
                 }
@@ -967,8 +976,7 @@ static void exec_func(uint32_t fidx) {
                 int64_t rv = wt->nresults ? pop() : 0;
                 g_sp = blocks[0].sp;
                 if (wt->nresults) push(rv);
-                g_call_depth--;
-                return;
+                goto fn_done;
             }
             case 0x10: {
                 uint32_t target = (uint32_t)read_u32_leb(c, len, &pc);
@@ -1131,6 +1139,8 @@ static void exec_func(uint32_t fidx) {
                 petard_abort(8, "wasm: unsupported opcode", 24);
         }
     }
+fn_done:
+    g_locals_top = saved_locals_top;
     g_call_depth--;
 }
 
