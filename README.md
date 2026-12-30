@@ -2,9 +2,17 @@
 
 > *"For 'tis the sport to have the enginer hoist with his own petard."*
 
-**Petard** is a sub-millisecond, OS-less, hardware-isolated **nano-VMM** written in **Blood `0.0.26`** (MIT licensed), inspired by Microsoft Hyperlight.
+**Petard** is a sub-millisecond, OS-less, hardware-isolated **nano-VMM** written in **Blood `0.0.28`** (MIT licensed, zero `unsafe` in Blood), inspired by Microsoft Hyperlight.
 
-Instead of booting a full Linux kernel, rootfs, or virtualized PCI/virtio devices, Petard loads freestanding native binaries (ELF64, Mach-O 64-bit, or flat binary) — or embedded freestanding **Lua** and **WebAssembly** runtimes — directly into hardware-virtualized guest memory via **Apple Silicon `Hypervisor.framework`** (macOS ARM64) and **Linux `/dev/kvm`** (x86_64 & ARM64).
+Instead of booting a full Linux kernel, rootfs, or virtualized PCI/virtio devices, Petard loads freestanding native binaries (ELF64, Mach-O 64-bit, or flat binary) — or embedded freestanding **Lua** and **WebAssembly / WASI Preview 1** runtimes — directly into hardware-virtualized guest memory via **Apple Silicon `Hypervisor.framework`** (macOS ARM64) and **Linux `/dev/kvm`** (x86_64 & ARM64), restoring clean guest state in **`~9 µs` P50** via hardware dirty-page incremental snapshots.
+
+## Key Capabilities
+
+- **Hardware-Isolated Multi-Runtime Execution:** Freestanding native C/ELF64/Mach-O, **WebAssembly 1.0 & WASI Preview 1** (`wasi_snapshot_preview1` with off-stack execution frames, running Blood-to-Wasm & unmodified WASI modules), and **expanded Lua** (tables, `string.*`, `table.*`, `math.*`, native `json.encode`/`json.decode`, `random_hex`, step-gas DoS budget).
+- **Dirty-Page Incremental Snapshots:** Linux `KVM_GET_DIRTY_LOG` and Apple Silicon HVF stage-2 write-protect dirty bitmaps with coalesced `hv_vm_protect`, restoring only mutated guest pages (`~9 µs` P50).
+- **Multi-Core MicroVM Pools & Lock-Free SHM IPC:** In-process N-VM hardware pool on Linux `/dev/kvm` (`DirectRuntime.load_pool`) and lock-free C11 atomic `mmap` shared-memory ring IPC (`hv.ShmChannel`) on macOS Apple Silicon HVF.
+- **Capability-Gated In-VM Storage & Egress:** Default-deny per-app policies governing direct host KV (`bloodkey`), S3/R2 object storage (`b4`), serverless SQLite (`bloodrow`), and SSRF/IMDS-hardened HTTP egress with host-side secret injection — in both embedded `DirectRuntime` ([`bloodmist`](https://github.com/mcroydon/bloodmist)) and standalone `petard daemon` (`--kv-backend`, `--r2-backend`, `--sql-backend`).
+- **Audited Hypervisor Boundary:** Hardened against SHM TOCTOU, GPA overflows, Wasm/Lua memory escapes, infinite loops, and hostile hypercalls — verified by an 11-probe red-team security suite (see [SECURITY.md](SECURITY.md)).
 
 ## Real Measured Performance (Apple Silicon ARM64, `Hypervisor.framework`)
 
@@ -29,9 +37,9 @@ Measured directly with `petard bench` using real hardware microVMs (`1360 KB` ma
 |                                                                      |
 |  pkg/loader    Pure-Blood ELF64 + Mach-O 64 + Raw W^X loader         |
 |  pkg/policy    Default-deny caps, RAM/time/hypercall/output budgets  |
-|  pkg/snapshot  In-memory vCPU + writable-RAM snapshots (~25 us reset)|
-|  pkg/petard    Embeddable Sandbox library + KV & secret HTTP bridge  |
-|  pkg/daemon    Pre-warmed snapshot HTTP/1.1 server + /v1/metrics     |
+|  pkg/snapshot  Dirty-page incremental snapshots (~9 us P50 reset)      |
+|  pkg/petard    Embeddable Sandbox + KV, R2, SQL & secret HTTP bridge |
+|  pkg/daemon    Pre-warmed multi-app HTTP/1.1 daemon + DirectRuntime  |
 |  app/petard    CLI: check-hv, inspect, run, lua, wasm, bench, top    |
 +---------------------------------+------------------------------------+
                                   | 7 hypercalls only (HVC #0x051B / OUT 0x51B)
@@ -100,9 +108,13 @@ blood build petard_cli.main -o target/petard
 # Benchmark cold-boot and sub-millisecond warm snapshot restore
 ./target/petard bench target/guests/sha256.bin --cold-iters 50 --iters 2000
 
-# Start multi-app Workers daemon (Lua + Blood-to-Wasm + native) with 4 hardware VM workers + bloodkey KV
+# Start multi-app Workers daemon (Lua + Blood-to-Wasm + WASI + native) with 4 hardware VM workers + KV/R2/SQL backends
 ./scripts/build_wasm_workers.sh
-./target/petard daemon --config examples/workers/workers.toml --workers 4 --kv-backend bloodkey://127.0.0.1:6379 --port 8477
+./target/petard daemon --config examples/workers/workers.toml --workers 4 \
+  --kv-backend bloodkey://127.0.0.1:6379 \
+  --r2-backend http://127.0.0.1:9000 \
+  --sql-backend http://127.0.0.1:8200 \
+  --port 8477
 
 # Or listen on a Unix domain socket and attach live terminal dashboard
 ./target/petard daemon --config examples/workers/workers.toml --unix /tmp/petard.sock
@@ -123,10 +135,10 @@ python3 tools/conformance/workers_stack_probe.py  # 12/12 multi-app, blood.wasm,
 
 ## Roadmap, Security & Changelog
 
-`petard` stays laser-focused on **sub-millisecond hardware-isolated execution** — evolving toward a self-hosted **Cloudflare Workers-style stack in pure Blood** combining [`bloodbal`](https://github.com/mcroydon/bloodbal) (HTTP ingress & routing), **`petard`** (multi-worker pools, multi-app/port routing, WASI-HTTP & Blood/Wasm/Lua workers), and [`bloodkey`](https://github.com/mcroydon/bloodkey) (KV, cache, Pub/Sub & Streams state):
+`petard` powers the hardware-isolated compute layer of the pure-Blood Cloudflare Workers stack ([`bloodmist`](https://github.com/mcroydon/bloodmist)), uniting [`bloodbal`](https://github.com/mcroydon/bloodbal) (HTTP/2 & AWS-LC TLS 1.3 ingress), **`petard`** (HVF/KVM microVMs with WASI Preview 1, dirty-page snapshots, and multi-core pools), [`bloodkey`](https://github.com/mcroydon/bloodkey) (Valkey KV & Streams), [`b4`](https://github.com/mcroydon/b4) (4+2 RS R2/S3), [`bloodrow`](https://github.com/mcroydon/bloodrow) (serverless SQLite 3 / D1), and [`bloodpact`](https://github.com/mcroydon/bloodpact) (VSR+PAR consensus):
 
-- [ROADMAP.md](ROADMAP.md) — planned milestones (`v0.2.0` multi-app/port routing, multi-worker pools & `bloodkey` KV bridge, `v0.3.0` Blood-to-Wasm workers & WASI-HTTP, `v0.4.0` unified Blood Edge Stack)
-- [SECURITY.md](SECURITY.md) — threat model, hardware isolation boundaries, and hostile probe coverage
+- [ROADMAP.md](ROADMAP.md) — shipped milestones (`v0.1`–`v0.3.12`: multi-app/port routing, multi-worker HVF/KVM pools & SHM IPC, WASI Preview 1, dirty-page incremental snapshots, in-VM KV/R2/SQL hostcalls, and hypervisor security audit) and future work
+- [SECURITY.md](SECURITY.md) — threat model, hardware isolation boundaries, and 11-probe red-team / hostile guest coverage
 - [CHANGELOG.md](CHANGELOG.md) — release history
 
 ## License
