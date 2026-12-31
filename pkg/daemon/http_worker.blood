@@ -32,6 +32,7 @@ pub fn status_line_for_code(code: u32) -> str {
     else if code == 403u32 { "403 Forbidden" }
     else if code == 404u32 { "404 Not Found" }
     else if code == 405u32 { "405 Method Not Allowed" }
+    else if code == 408u32 { "408 Request Timeout" }
     else if code == 409u32 { "409 Conflict" }
     else if code == 413u32 { "413 Content Too Large" }
     else if code == 422u32 { "422 Unprocessable Entity" }
@@ -39,8 +40,28 @@ pub fn status_line_for_code(code: u32) -> str {
     else if code == 500u32 { "500 Internal Server Error" }
     else if code == 502u32 { "502 Bad Gateway" }
     else if code == 503u32 { "503 Service Unavailable" }
+    else if code == 504u32 { "504 Gateway Timeout" }
     else if code >= 100u32 && code <= 599u32 { "${code} Status" }
     else { "200 OK" }
+}
+
+/// Maps a microVM `ExitStatus` to a semantic HTTP status code so hostile or trapped
+/// sandbox executions never return `200 OK`.
+pub fn http_status_for_exit(st: petard.ExitStatus) -> u32 {
+    match st {
+        .Ok { code } => if code == 0u64 { 200u32 } else { 422u32 }
+        .UnauthorizedHostCall { .. } => 403u32
+        .InvalidHypercall { .. } => 403u32
+        .InvalidGuestPointer { .. } => 403u32
+        .Timeout => 408u32
+        .GuestAbort { code, .. } => if code == 11u64 { 408u32 } else { 422u32 }
+        .OutputLimitExceeded => 413u32
+        .HypercallLimitExceeded => 429u32
+        .MemoryFault { .. } => 422u32
+        .IllegalInsn { .. } => 422u32
+        .Halt { .. } => 422u32
+        .UnknownExit { .. } => 500u32
+    }
 }
 
 /// Extracts sanitized `Name: Value\n` header lines from a raw HTTP/1.1 header section

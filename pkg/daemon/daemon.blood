@@ -966,7 +966,8 @@ pub fn serve(move config: Config) -> i32 needs {
                                         if response_mode == 2u32 {
                                             let meta_hdrs = "X-Petard-App: ${apps[idx].name}\r\nX-Petard-Restore-Us: ${restore_us}\r\nX-Petard-Run-Us: ${run_us}\r\nX-Petard-Status: ${lbl}\r\n"
                                             if !ok {
-                                                send_http_extra(conn, "500 Internal Server Error", "text/plain; charset=utf-8", meta_hdrs, res.output)
+                                                let err_st = status_line_for_code(http_status_for_exit(res.status))
+                                                send_http_extra(conn, err_st, "text/plain; charset=utf-8", meta_hdrs, res.output)
                                             } else {
                                                 match parse_worker_output(res.output) {
                                                     .Raw => {
@@ -1001,13 +1002,14 @@ pub fn serve(move config: Config) -> i32 needs {
                                                 }
                                             }
                                         } else if response_mode == 1u32 {
-                                            let st = if ok { "200 OK" } else { "422 Unprocessable Entity" }
+                                            let st = status_line_for_code(http_status_for_exit(res.status))
                                             send_http(conn, st, "application/octet-stream", res.output)
                                         } else {
+                                            let st = status_line_for_code(http_status_for_exit(res.status))
                                             let out_s = bytes_lossy(res.output)
                                             let log_s = bytes_lossy(res.logs)
                                             let resp_json = "{\"ok\":${ok},\"app\":\"${json_esc(apps[idx].name)}\",\"status\":\"${json_esc(lbl)}\",\"output\":\"${json_esc(out_s)}\",\"logs\":\"${json_esc(log_s)}\",\"hypercalls\":${res.hypercalls},\"restore_us\":${restore_us},\"run_us\":${run_us}}\n"
-                                            send_http(conn, "200 OK", "application/json", std.bytes.of_str(resp_json))
+                                            send_http(conn, st, "application/json", std.bytes.of_str(resp_json))
                                         }
                                     }
                                     .None => {

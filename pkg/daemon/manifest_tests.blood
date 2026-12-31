@@ -103,3 +103,19 @@ test "sanitize_rel_path blocks traversal and normalizes routes" {
     assert daemon.mime_for_path("app.wasm") == "application/wasm"
     assert daemon.mime_for_path("index.html") == "text/html; charset=utf-8"
 }
+
+test "http_status_for_exit maps hostile and trapped microVM exits to semantic HTTP errors" {
+    assert daemon.http_status_for_exit(.Ok { code: 0u64 }) == 200u32
+    assert daemon.http_status_for_exit(.Ok { code: 1u64 }) == 422u32
+    assert daemon.http_status_for_exit(.UnauthorizedHostCall { fn_id: 2u64 }) == 403u32
+    assert daemon.http_status_for_exit(.InvalidHypercall { op: 99u64 }) == 403u32
+    assert daemon.http_status_for_exit(.InvalidGuestPointer { op: 1u64, gpa: 0u64, len: 8u64 }) == 403u32
+    assert daemon.http_status_for_exit(.Timeout) == 408u32
+    assert daemon.http_status_for_exit(.GuestAbort { code: 11u64, msg: "lua: step limit exceeded" }) == 408u32
+    assert daemon.http_status_for_exit(.GuestAbort { code: 3u64, msg: "lua: syntax error" }) == 422u32
+    assert daemon.http_status_for_exit(.OutputLimitExceeded) == 413u32
+    assert daemon.http_status_for_exit(.HypercallLimitExceeded) == 429u32
+    assert daemon.http_status_for_exit(.MemoryFault { kind: "data_abort", pc: 0u64, fault_addr: 0u64, syndrome: 0u64 }) == 422u32
+    assert daemon.http_status_for_exit(.IllegalInsn { pc: 0u64 }) == 422u32
+    assert daemon.http_status_for_exit(.UnknownExit { kind: 0u32, pc: 0u64, syndrome: 0u64 }) == 500u32
+}

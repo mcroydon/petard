@@ -700,10 +700,11 @@ pub fn DirectRuntime.dispatch_with_storage(
     if response_mode == 2u32 {
         let meta_hdrs = "X-Petard-App: ${rt.apps[idx].name}\r\nX-Petard-Restore-Us: ${restore_us}\r\nX-Petard-Run-Us: ${run_us}\r\nX-Petard-Status: ${lbl}\r\nX-Bloodmist-Mode: direct\r\n"
         if !ok {
+            let err_code = http_status_for_exit(res.status)
             let cl = res.output.len()
             return DirectResponse {
-                status_code: 500u32
-                status_line: "500 Internal Server Error"
+                status_code: err_code
+                status_line: status_line_for_code(err_code)
                 content_type: "text/plain; charset=utf-8"
                 extra_headers: meta_hdrs
                 body: move res.output
@@ -761,13 +762,14 @@ pub fn DirectRuntime.dispatch_with_storage(
             }
         }
     } else if response_mode == 1u32 {
-        let code = if ok { 200u32 } else { 422u32 }
+        let code = http_status_for_exit(res.status)
         DirectResponse.simple(code, "application/octet-stream", res.output)
     } else {
+        let code = http_status_for_exit(res.status)
         let out_s = bytes_lossy(res.output)
         let log_s = bytes_lossy(res.logs)
         let resp_json = "{\"ok\":${ok},\"app\":\"${json_esc(rt.apps[idx].name)}\",\"status\":\"${json_esc(lbl)}\",\"output\":\"${json_esc(out_s)}\",\"logs\":\"${json_esc(log_s)}\",\"hypercalls\":${res.hypercalls},\"restore_us\":${restore_us},\"run_us\":${run_us}}\n"
-        DirectResponse.simple(200u32, "application/json", std.bytes.of_str(resp_json))
+        DirectResponse.simple(code, "application/json", std.bytes.of_str(resp_json))
     }
 }
 
