@@ -2,6 +2,11 @@
 
 All notable changes to `petard` are documented in this file.
 
+## [0.3.14] - 2027-01-01
+
+### Changed
+- **Blood toolchain `0.0.28` → `0.0.30`:** Rebuilt and re-verified on Blood `0.0.30` (toolchain pin, lockfile, and CI setup action). No source or behavior changes.
+
 ## [0.3.6] - 2026-12-29
 
 ### Fixed
